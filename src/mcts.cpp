@@ -1,21 +1,21 @@
 #include "mcts.h"
 
+#include <omp.h>
+
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <exception>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "inference_queue.h"
+#include "omp_sync.h"
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -46,48 +46,6 @@ class PhaseTimer {
  private:
   double* elapsed_ms_;
   Clock::time_point start_;
-};
-
-// Lightweight spinlock for synchronizing access to a tree node.
-class SpinLock {
- public:
-  SpinLock() = default;
-  SpinLock(const SpinLock&) noexcept {}
-  SpinLock& operator=(const SpinLock&) noexcept { return *this; }
-
-  void lock() noexcept {
-    while (locked_.exchange(true, std::memory_order_acquire)) {
-      while (locked_.load(std::memory_order_relaxed)) {
-        std::this_thread::yield();
-      }
-    }
-  }
-
-  void unlock() noexcept { locked_.store(false, std::memory_order_release); }
-
- private:
-  std::atomic<bool> locked_{false};
-};
-
-// RAII container that joins all spawned threads on destruction.
-class ThreadGroup {
- public:
-  explicit ThreadGroup(size_t capacity) { threads_.reserve(capacity); }
-
-  ThreadGroup(const ThreadGroup&) = delete;
-  ThreadGroup& operator=(const ThreadGroup&) = delete;
-
-  ~ThreadGroup() {
-    for (std::thread& thread : threads_) thread.join();
-  }
-
-  template <typename Function>
-  void Spawn(Function&& function) {
-    threads_.emplace_back(std::forward<Function>(function));
-  }
-
- private:
-  std::vector<std::thread> threads_;
 };
 
 // Validation rule pairing a predicate, error message, and default resetter.
@@ -205,13 +163,13 @@ struct MCTS::TreeNode {
   float value_sum = 0.0f;
   int in_flight = 0;
 
-  SpinLock lock;
+  OmpNodeLock lock;
   std::vector<TreeNode> children;
 
   TreeNode(TreeNode* parent, Action action, float prior)
       : parent(parent), action(action), prior(prior) {}
 
-  SpinLock& stats_lock() { return parent ? parent->lock : lock; }
+  OmpNodeLock& stats_lock() { return parent ? parent->lock : lock; }
 
   float MeanValue() const {
     return visits > 0 ? value_sum / static_cast<float>(visits) : 0.0f;
@@ -266,7 +224,7 @@ class MCTS::Worker {
     TreeNode* node = &root_;
     float parent_count = 0.0f;
     {
-      std::lock_guard guard(node->lock);
+      OmpLockGuard guard(node->lock);
       parent_count = ExplorationCount(*node);
       ++node->in_flight;
     }
@@ -275,7 +233,7 @@ class MCTS::Worker {
     while (true) {
       TreeNode* child = nullptr;
       {
-        std::lock_guard guard(node->lock);
+        OmpLockGuard guard(node->lock);
         if (node->children.empty()) break;
 
         child = SelectChild(*node, parent_count);
@@ -313,7 +271,7 @@ class MCTS::Worker {
       children.emplace_back(&leaf, action, prior);
     }
 
-    std::lock_guard guard(leaf.lock);
+    OmpLockGuard guard(leaf.lock);
     if (leaf.children.empty()) {
       leaf.children = std::move(children);
     } else {
@@ -329,7 +287,7 @@ class MCTS::Worker {
     for (auto it = path_.rbegin(); it != path_.rend(); ++it) {
       TreeNode& node = **it;
       {
-        std::lock_guard guard(node.stats_lock());
+        OmpLockGuard guard(node.stats_lock());
         --node.in_flight;
         ++node.visits;
         node.value_sum += value;
@@ -423,38 +381,70 @@ std::vector<MoveVisits> MCTS::Search(const GamePosition& position,
   }
 
   // Shared playout budget across all worker threads.
-  std::atomic<int> dispatched{0};
-  std::atomic<bool> stop{false};
+  int dispatched = 0;
+  int stop = 0;
   const Clock::time_point deadline =
       Clock::now() + std::chrono::milliseconds(options_.think_time_ms);
 
   const auto claim_playout = [&] {
-    if (stop.load(std::memory_order_relaxed)) return false;
+    int stopped;
+#pragma omp atomic read
+    stopped = stop;
+    if (stopped) return false;
+
     if (options_.search_limit == SearchLimit::kThinkTime) {
       return Clock::now() < deadline;
     }
-    return dispatched.fetch_add(1, std::memory_order_relaxed) <
-           options_.num_playouts;
+
+    int ticket;
+#pragma omp atomic capture
+    ticket = dispatched++;
+    return ticket < options_.num_playouts;
   };
 
-  // Run worker threads and capture the first evaluator error, if any.
-  std::mutex error_mutex;
+  // Run one team: thread 0 batches inference for the workers on the other
+  // threads. Exceptions must not leave the parallel region, so each worker
+  // records the first evaluator error, if any.
+  const int team = num_workers + 1;
+  int team_size = 0;
+  OmpLock error_lock;
   std::exception_ptr first_error;
+  TeamSync sync;
 
+  sync.Fork();
+#pragma omp parallel num_threads(team)
   {
-    ThreadGroup threads(num_workers);
-    for (int i = 0; i < num_workers; ++i) {
-      threads.Spawn([&, worker = &workers[i],
-                     client = std::move(clients[i])]() mutable {
-        try {
-          while (claim_playout()) worker->Playout(client);
-        } catch (...) {
-          std::lock_guard lock(error_mutex);
+    sync.Enter();
+    const int thread = omp_get_thread_num();
+    const bool complete = omp_get_num_threads() == team;
+    if (thread == 0) team_size = omp_get_num_threads();
+
+    if (complete && thread == 0) {
+      queue.Run();
+    } else if (complete) {
+      // Leaving this block disconnects the worker from the queue.
+      InferenceQueue::Client client = std::move(clients[thread - 1]);
+      Worker& worker = workers[thread - 1];
+      try {
+        while (claim_playout()) worker.Playout(client);
+      } catch (...) {
+        {
+          OmpLockGuard guard(error_lock);
           if (!first_error) first_error = std::current_exception();
-          stop.store(true, std::memory_order_relaxed);
         }
-      });
+
+#pragma omp atomic write
+        stop = 1;
+      }
     }
+    sync.Leave();
+  }
+  sync.Join();
+
+  if (team_size != team) {
+    throw std::runtime_error("OpenMP provided " + std::to_string(team_size) +
+                             " of the " + std::to_string(team) +
+                             " threads the search requires");
   }
 
   if (first_error) {

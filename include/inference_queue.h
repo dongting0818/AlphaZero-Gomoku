@@ -1,17 +1,18 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <exception>
-#include <mutex>
-#include <thread>
+#include <vector>
 
 #include "game_position.h"
+#include "omp_sync.h"
 #include "policy_value_network.h"
 
-// Collects evaluation requests from worker threads into batched evaluator calls.
+// Collects evaluation requests from worker threads into batched evaluator
+// calls. The queue starts no thread of its own: one thread of an OpenMP team
+// calls Run() while the other threads submit positions through their clients.
 class InferenceQueue {
  public:
   class Client;
@@ -29,33 +30,42 @@ class InferenceQueue {
   InferenceQueue& operator=(const InferenceQueue&) = delete;
   ~InferenceQueue();
 
-  // Registers a worker client with the queue.
+  // Registers a worker client with the queue. Connect every client before
+  // Run() starts.
   Client Connect();
+
+  // Evaluates batches on the calling thread until every client has
+  // disconnected.
+  void Run();
 
   Stats stats() const;
 
  private:
+  using Clock = std::chrono::steady_clock;
+
   struct Request;
 
   Evaluation Evaluate(const GamePosition& position);
   void Disconnect();
-  void Run();
+
+  bool WaitForBatch(std::vector<Request*>& batch);
+  void EvaluateBatch(const std::vector<Request*>& batch);
   bool IsBatchReady() const;
 
   PolicyValueEvaluator& evaluator_;
   const size_t batch_size_;
   const std::chrono::microseconds timeout_;
 
-  mutable std::mutex mutex_;
-  std::condition_variable evaluator_cv_;
-  std::condition_variable client_cv_;
+  // Guards the fields below.
+  mutable OmpLock lock_;
   std::deque<Request*> pending_;
   int clients_ = 0;
-  bool closing_ = false;
   std::exception_ptr error_;
   Stats stats_;
 
-  std::thread evaluator_thread_;
+  // Counts queued requests and disconnects. Updated under `lock_` and read
+  // atomically by Run() to notice changes without taking the lock.
+  std::int64_t events_ = 0;
 };
 
 // Worker handle for submitting positions to an InferenceQueue.

@@ -14,7 +14,7 @@ A Gomoku (Five in a Row) game written in C++17 with a Dear ImGui GUI. Supports P
 |---|---|
 | Linux x86_64 | Supported platform |
 | CMake ≥ 3.28 | Build system |
-| C++17 compiler | GCC 9+ or Clang 10+ |
+| C++17 compiler with OpenMP | GCC 9+ or Clang 10+ (Clang also needs the `libomp` development package) |
 | CUDA Toolkit 13.0 | Required to build against LibTorch |
 | NVIDIA GPU and compatible driver | Required for AI inference with CUDA 13.0 |
 | LibTorch 2.11.0 + CUDA 13.0 | Downloaded automatically by CMake |
@@ -102,8 +102,8 @@ until the batch result returns; Expansion covers legal moves, prior
 normalization, and child creation; Backup covers value propagation. Inference
 is the batch evaluator's time inside the model call (feature encoding,
 inference, and returning results to CPU) and overlaps Evaluation. Terminal
-leaves skip Evaluation and Expansion. Thread start-up and final move selection
-also contribute to total thinking time.
+leaves skip Evaluation and Expansion. Starting the OpenMP team and final move
+selection also contribute to total thinking time.
 
 `playouts` counts completed simulations, `batches` counts model calls, and
 `batched_positions` counts the positions sent in them. `collisions` counts
@@ -154,7 +154,9 @@ Coordinates are used directly, with action index `row * 15 + col`; there is no f
 
 ### Parallel Search
 
-Each search runs `num_threads` worker threads over one shared tree (tree parallelization). Every node has its own spinlock guarding its children and their statistics, and a worker never holds two locks at once. Workers that reach an unexpanded leaf put its position into an inference queue and block. A separate batch evaluator thread sends queued positions to the model as one `[B, 3, 15, 15]` batch when `batch_size` positions are waiting, when every active worker is waiting, or when the oldest request has waited `batch_timeout_us`. Threads are started for each search and joined before the move is chosen; one worker is used when `num_threads = 1`.
+Parallel search is written with OpenMP. Each search opens one `#pragma omp parallel` region with `num_threads + 1` threads over one shared tree (tree parallelization): thread 0, the thread that called the search, is the batch evaluator, and the other `num_threads` threads are workers. Every node has its own OpenMP lock (`omp_lock_t`) guarding its children and their statistics, and a worker never holds two locks at once. Node locks are created with the `omp_sync_hint_uncontended` hint, because every expansion creates up to 225 of them and most are never contended. Workers that reach an unexpanded leaf put its position into an inference queue and wait. The batch evaluator sends queued positions to the model as one `[B, 3, 15, 15]` batch when `batch_size` positions are waiting, when every active worker is waiting, or when the oldest request has waited `batch_timeout_us`. The region ends, and the move is chosen, once every worker has used up the search budget; one worker is used when `num_threads = 1`.
+
+OpenMP has no condition variables, so waiting is done by polling: a worker polls a per-request flag until its result is published, and the batch evaluator polls the queue. Both spin briefly and then call `sched_yield()`, so waiting threads stay runnable and use CPU time while the model runs. The shared playout counter, stop flag, and request flags use `#pragma omp atomic`; the queue itself is guarded by an OpenMP lock. The search fails with an error, leaving the tree unchanged, if the OpenMP runtime provides fewer threads than requested (for example under `OMP_THREAD_LIMIT` or `OMP_DYNAMIC=true`). The runtime keeps its threads between searches, and settings such as `OMP_WAIT_POLICY` and `OMP_PROC_BIND` apply.
 
 `parallel_mode` chooses how workers avoid following each other down the same path while results are pending. Each worker pre-updates every node it passes and reverts the pre-update during backup:
 
@@ -199,6 +201,7 @@ Each AI has an independently seeded random engine, so different games can produc
 - `GamePosition` combines a Board with the side to move, last move and result. `PlayMove(action)` requires a legal action in an ongoing position; debug assertions enforce this precondition. Undo and replay share `GamePosition::Rebuild`.
 - `Game` handles modes, human-only clocks, input validation, forfeit and move records; search copies positions without move histories. ReplayController validates move sequences after FileManager parses the file.
 - `PolicyValueNetwork` owns three-channel feature encoding and the TorchScript backend (defaulting to CUDA for gameplay, with CPU support for headless contract tests). Its header also declares the small `PolicyValueEvaluator` interface used to test MCTS without a GPU. `PolicyValueEvaluator::EvaluateBatch` evaluates several positions at once; its default evaluates them one by one. Each `AIPlayer` owns an MCTS instance and may share an evaluator; `ObserveMove` advances the tree after a move is accepted. Search is parallel internally, but Search, ObserveMove and Reset on one MCTS must run serially, and two searches must not share an evaluator at the same time.
+- `InferenceQueue` owns no thread: one thread of the search team calls `Run()` while the others submit positions through their clients. `omp_sync.h` holds the OpenMP lock wrapper, the polling backoff, and the ThreadSanitizer hooks. The GUI still starts each AI move with `std::async` so the window stays responsive; the search inside it is OpenMP.
 
 ### Tests
 
@@ -211,12 +214,12 @@ ctest --test-dir build --output-on-failure
 
 Core tests cover board rules, feature orientation, undo, replay validation, timers, AI configuration, and MCTS search, including parallel invariants (pre-updates fully reverted, batch limits, worker spreading per mode, think-time limits, and error recovery). Simulation tests cover phase timing, alternating AI identities, color-specific win rates, draws, CSV/summary consistency, and failed runs. CLI tests check help and invalid arguments without a display. The checkpoint contract and two-game simulation smoke tests load the real model on CPU. The model tests also check that batched inference matches single-position inference. The CUDA backend smoke test is explicitly skipped when a GPU is unavailable; this does not enable CPU inference in the game or simulation CLI. The existing Linux/CUDA build requirements still apply.
 
-To check the parallel search for data races, build with ThreadSanitizer in a separate directory and run the core and simulation tests. LibTorch is not instrumented, so the model tests are not meaningful under TSan. Recent kernels need address-space randomization disabled with `setarch -R`:
+To check the parallel search for data races, build with ThreadSanitizer in a separate directory and run the core and simulation tests. LibTorch is not instrumented, so the model tests are not meaningful under TSan. TSan cannot see inside the OpenMP runtime either, so `omp_sync.h` tells it about the ordering that OpenMP locks and the team's fork and join provide; these hooks compile to nothing in normal builds. The hooks have been checked with Clang and the LLVM OpenMP runtime (`libomp`); other compiler and runtime pairs may report false positives. Recent kernels need address-space randomization disabled with `setarch -R`:
 
 ```bash
-cmake -B build-tsan -DGOMOKU_TSAN=ON
+cmake -B build-tsan -DGOMOKU_TSAN=ON -DCMAKE_CXX_COMPILER=clang++
 cmake --build build-tsan --target gomoku_core_tests gomoku_simulation_tests -j$(nproc)
-setarch $(uname -m) -R ctest --test-dir build-tsan -R "^(core|simulation)$" --output-on-failure
+TSAN_OPTIONS=ignore_noninstrumented_modules=1 setarch $(uname -m) -R ctest --test-dir build-tsan -R "^(core|simulation)$" --output-on-failure
 ```
 
 ### Timer

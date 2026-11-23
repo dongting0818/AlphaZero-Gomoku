@@ -1,7 +1,10 @@
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -21,6 +24,7 @@
 #include "game.h"
 #include "inference_queue.h"
 #include "match.h"
+#include "omp_sync.h"
 #include "policy_value_network.h"
 #include "replay_controller.h"
 #include "test_support.h"
@@ -1088,32 +1092,89 @@ void ParallelSearchErrors() {
   CHECK(search.CountInFlight() == 0);
 }
 
+using ClientBody = std::function<void(InferenceQueue::Client&)>;
+
+// Runs `queue` on an OpenMP team: thread 0 batches inference while every other
+// thread runs one of `bodies` with its own client and then disconnects.
+void RunQueueTeam(InferenceQueue& queue,
+                  const std::vector<ClientBody>& bodies) {
+  std::vector<InferenceQueue::Client> clients;
+  for (size_t i = 0; i < bodies.size(); ++i) clients.push_back(queue.Connect());
+
+  const int team = static_cast<int>(bodies.size()) + 1;
+  int team_size = 0;
+  OmpLock error_lock;
+  std::exception_ptr error;
+  TeamSync sync;
+
+  sync.Fork();
+#pragma omp parallel num_threads(team)
+  {
+    sync.Enter();
+    const int thread = omp_get_thread_num();
+    const bool complete = omp_get_num_threads() == team;
+    if (thread == 0) team_size = omp_get_num_threads();
+
+    if (complete && thread == 0) {
+      queue.Run();
+    } else if (complete) {
+      InferenceQueue::Client client = std::move(clients[thread - 1]);
+      try {
+        bodies[thread - 1](client);
+      } catch (...) {
+        OmpLockGuard guard(error_lock);
+        if (!error) error = std::current_exception();
+      }
+    }
+    sync.Leave();
+  }
+  sync.Join();
+
+  clients.clear();
+  CHECK(team_size == team);
+  if (error) std::rethrow_exception(error);
+}
+
+// Polls until `flag` reaches `target`.
+void WaitUntil(const int& flag, int target) {
+  SpinWait wait;
+  while (true) {
+    int value;
+#pragma omp atomic read
+    value = flag;
+    if (value == target) return;
+    wait.Pause();
+  }
+}
+
 void InferenceQueueBatching() {
+  using Clock = std::chrono::steady_clock;
   BatchRecorder evaluator;
 
   // Full batches and all-clients-waiting batches flush immediately.
   {
     InferenceQueue queue(evaluator, 2, std::chrono::seconds(1));
-    std::vector<InferenceQueue::Client> clients;
-    for (int i = 0; i < 3; ++i) clients.push_back(queue.Connect());
+    int finished = 0;
 
-    const auto start = std::chrono::steady_clock::now();
-    std::vector<std::thread> threads;
-    for (int i = 0; i < 2; ++i) {
-      threads.emplace_back([&, client = &clients[i]] {
-        CHECK(Near(client->Evaluate(GamePosition()).value, 0.1f));
-      });
-    }
-    for (std::thread& thread : threads) thread.join();
+    const ClientBody evaluate_once = [&](InferenceQueue::Client& client) {
+      const float value = client.Evaluate(GamePosition()).value;
+#pragma omp atomic update
+      ++finished;
+      CHECK(Near(value, 0.1f));
+    };
 
-    CHECK(std::chrono::steady_clock::now() - start <
-          std::chrono::milliseconds(500));
-    CHECK(evaluator.batches.size() == 1 && evaluator.batches[0].size() == 2);
+    // Evaluates alone after the first two clients have got their batch.
+    const ClientBody evaluate_last = [&](InferenceQueue::Client& client) {
+      WaitUntil(finished, 2);
+      client.Evaluate(GamePosition());
+    };
 
-    clients.pop_back();
-    clients.pop_back();
-    clients[0].Evaluate(GamePosition());
-    CHECK(evaluator.batches.size() == 2 && evaluator.batches[1].size() == 1);
+    const auto start = Clock::now();
+    RunQueueTeam(queue, {evaluate_once, evaluate_once, evaluate_last});
+
+    CHECK(Clock::now() - start < std::chrono::milliseconds(500));
+    CHECK(evaluator.batches.size() == 2);
+    CHECK(evaluator.batches[0].size() == 2 && evaluator.batches[1].size() == 1);
 
     const InferenceQueue::Stats stats = queue.stats();
     CHECK(stats.batches == 2 && stats.batched_positions == 3);
@@ -1123,13 +1184,24 @@ void InferenceQueueBatching() {
   // Partial batches flush once the batch timeout expires.
   evaluator.batches.clear();
   InferenceQueue queue(evaluator, 4, std::chrono::milliseconds(30));
-  InferenceQueue::Client waiting = queue.Connect();
-  InferenceQueue::Client idle = queue.Connect();
+  int finished = 0;
+  Clock::duration waited{};
 
-  const auto start = std::chrono::steady_clock::now();
-  waiting.Evaluate(GamePosition());
-  CHECK(std::chrono::steady_clock::now() - start >=
-        std::chrono::milliseconds(30));
+  const ClientBody waiting = [&](InferenceQueue::Client& client) {
+    const auto start = Clock::now();
+    client.Evaluate(GamePosition());
+    waited = Clock::now() - start;
+#pragma omp atomic write
+    finished = 1;
+  };
+
+  // Stays connected without submitting anything.
+  const ClientBody idle = [&](InferenceQueue::Client&) {
+    WaitUntil(finished, 1);
+  };
+
+  RunQueueTeam(queue, {waiting, idle});
+  CHECK(waited >= std::chrono::milliseconds(30));
   CHECK(evaluator.batches.size() == 1 && evaluator.batches[0].size() == 1);
 }
 
@@ -1138,11 +1210,14 @@ void InferenceQueueErrors() {
   evaluator.fail = true;
 
   InferenceQueue queue(evaluator, 1, std::chrono::milliseconds(1));
-  InferenceQueue::Client client = queue.Connect();
-  CheckThrows<std::runtime_error>([&] { client.Evaluate(GamePosition()); });
+  RunQueueTeam(queue, {[&](InferenceQueue::Client& client) {
+                 CheckThrows<std::runtime_error>(
+                     [&] { client.Evaluate(GamePosition()); });
 
-  evaluator.fail = false;
-  CheckThrows<std::runtime_error>([&] { client.Evaluate(GamePosition()); });
+                 evaluator.fail = false;
+                 CheckThrows<std::runtime_error>(
+                     [&] { client.Evaluate(GamePosition()); });
+               }});
   CHECK(evaluator.batches.empty());
 }
 

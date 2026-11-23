@@ -32,6 +32,9 @@ if (NOT CAFFE2_USE_CUDA)
   message(FATAL_ERROR "LibTorch with CUDA support is required")
 endif()
 
+# Parallel MCTS runs on OpenMP.
+find_package(OpenMP REQUIRED)
+
 # Optional ThreadSanitizer build for checking parallel MCTS. LibTorch is not
 # instrumented, so only the core and simulation tests give clean reports.
 option(GOMOKU_TSAN "Build with ThreadSanitizer" OFF)
@@ -63,6 +66,7 @@ add_library(gomoku_core STATIC
 )
 target_include_directories(gomoku_core PUBLIC include)
 target_compile_options(gomoku_core PRIVATE -Wall -Wextra)
+target_link_libraries(gomoku_core PUBLIC OpenMP::OpenMP_CXX)
 
 # Neural network backend library encapsulating LibTorch / TorchScript.
 add_library(gomoku_nn STATIC
