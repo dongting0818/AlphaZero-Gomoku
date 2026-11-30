@@ -128,6 +128,51 @@ summary is writable. An unfinished game can leave move rows in `moves.csv` but
 does not contribute to summary statistics. Model initialization errors are
 reported before a run directory is created. `--help` prints command-line usage.
 
+### Comparing Builds
+
+`scripts/compare_search.py` runs the same search settings on several `gomoku`
+executables and compares them, for example the `std::thread` implementation on
+the `thread` branch against the OpenMP implementation on this branch. It needs
+Python 3.8 or newer and no extra packages.
+
+```bash
+# Build the other branch in its own worktree.
+git worktree add ../gomoku-thread thread
+git -C ../gomoku-thread submodule update --init --recursive
+cmake -S ../gomoku-thread -B ../gomoku-thread/build -DCMAKE_BUILD_TYPE=Release
+cmake --build ../gomoku-thread/build -j$(nproc)
+
+scripts/compare_search.py \
+    --build thread=../gomoku-thread/build/gomoku \
+    --build openmp=build/gomoku \
+    --threads 1,2,4,8,16 --games 20
+```
+
+For every build and setting the script runs `gomoku --simulation` in its own
+directory under `results/compare_<timestamp>/`, with a generated `gomoku.cfg`
+and a link to the model. AI Player 1 uses the setting under test; AI Player 2
+is the sequential baseline (`num_threads = 1`, `batch_size = 1`), or a copy of
+Player 1 with `--opponent mirror`. Builds alternate within each setting.
+Results go to `results.csv`, the machine and `OMP_*` variables to
+`environment.txt`, and two tables are printed: one row per run, and playouts
+per second side by side for each setting. Rerunning with the same `--out`
+reuses completed runs.
+
+| Column | Meaning |
+|---|---|
+| `think_ms` | Player 1's mean wall-clock time per move |
+| `playouts_per_s` | Player 1's playouts divided by its total thinking time |
+| `speedup` | Player 1's playouts per second divided by the baseline's (baseline opponent only) |
+| `mean_batch_size`, `collisions_per_move`, `inference_ms` | Player 1's figures from the `[search]` and `[timing]` summary sections |
+| `score` | Player 1's `(wins + 0.5 * draws) / games` |
+| `wall_s`, `cpu_s`, `cpu_per_wall` | Run time, CPU time, and their ratio for the whole process |
+
+`cpu_per_wall` covers both players, so use `--opponent mirror` when CPU use is
+the point. `--batch-sizes`, `--modes`, `--playouts`, `--think-time-ms`, and
+`--set KEY=VALUE` choose the settings; `--dry-run` lists the runs. Games differ
+from run to run because move sampling is seeded randomly and parallel search
+is not deterministic, so compare averages over enough games.
+
 ## How to Play
 
 Use the main menu to choose a mode. Everything is mouse-driven:
