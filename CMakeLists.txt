@@ -35,6 +35,20 @@ endif()
 # Parallel MCTS runs on OpenMP.
 find_package(OpenMP REQUIRED)
 
+# Lock hints are optional. GCC's libgomp declares omp_init_lock_with_hint() but
+# does not provide it, so check that a program using it links.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+check_cxx_source_compiles("
+  #include <omp.h>
+  int main() {
+    omp_lock_t lock;
+    omp_init_lock_with_hint(&lock, omp_sync_hint_uncontended);
+    omp_destroy_lock(&lock);
+    return 0;
+  }" GOMOKU_OMP_LOCK_HINTS)
+unset(CMAKE_REQUIRED_LIBRARIES)
+
 # Optional ThreadSanitizer build for checking parallel MCTS. LibTorch is not
 # instrumented, so only the core and simulation tests give clean reports.
 option(GOMOKU_TSAN "Build with ThreadSanitizer" OFF)
@@ -67,6 +81,9 @@ add_library(gomoku_core STATIC
 target_include_directories(gomoku_core PUBLIC include)
 target_compile_options(gomoku_core PRIVATE -Wall -Wextra)
 target_link_libraries(gomoku_core PUBLIC OpenMP::OpenMP_CXX)
+if (GOMOKU_OMP_LOCK_HINTS)
+  target_compile_definitions(gomoku_core PUBLIC GOMOKU_OMP_LOCK_HINTS)
+endif()
 
 # Neural network backend library encapsulating LibTorch / TorchScript.
 add_library(gomoku_nn STATIC

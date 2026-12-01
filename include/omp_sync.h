@@ -53,15 +53,22 @@ class TeamSync {
 // Locks and waiting
 // ---------------------------------------------------------------------------
 
-// Owns an OpenMP lock created with `Hint`. A copy gets its own unlocked lock,
-// so objects holding one stay copyable and movable.
-template <omp_sync_hint_t Hint>
-class HintedOmpLock {
+// How a lock is expected to be used.
+enum class LockUse {
+  kGeneral,
+  // Created in bulk and rarely contended, such as the lock of a tree node.
+  kUncontended,
+};
+
+// Owns an OpenMP lock. A copy gets its own unlocked lock, so objects holding
+// one stay copyable and movable.
+template <LockUse Use>
+class BasicOmpLock {
  public:
-  HintedOmpLock() { omp_init_lock_with_hint(&lock_, Hint); }
-  HintedOmpLock(const HintedOmpLock&) { omp_init_lock_with_hint(&lock_, Hint); }
-  HintedOmpLock& operator=(const HintedOmpLock&) { return *this; }
-  ~HintedOmpLock() { omp_destroy_lock(&lock_); }
+  BasicOmpLock() { Init(); }
+  BasicOmpLock(const BasicOmpLock&) { Init(); }
+  BasicOmpLock& operator=(const BasicOmpLock&) { return *this; }
+  ~BasicOmpLock() { omp_destroy_lock(&lock_); }
 
   void Acquire() {
     omp_set_lock(&lock_);
@@ -74,15 +81,25 @@ class HintedOmpLock {
   }
 
  private:
+  // Tells the runtime how the lock will be used, if it accepts lock hints. The
+  // build defines GOMOKU_OMP_LOCK_HINTS for those runtimes. LLVM's libomp
+  // needs the hint to create uncontended locks cheaply; GCC's libgomp has no
+  // hinted initializer and its plain locks are already cheap to create.
+  void Init() {
+#ifdef GOMOKU_OMP_LOCK_HINTS
+    omp_init_lock_with_hint(&lock_, Use == LockUse::kUncontended
+                                        ? omp_sync_hint_uncontended
+                                        : omp_sync_hint_none);
+#else
+    omp_init_lock(&lock_);
+#endif
+  }
+
   omp_lock_t lock_;
 };
 
-// General-purpose lock.
-using OmpLock = HintedOmpLock<omp_sync_hint_none>;
-
-// Lock for objects that are created in bulk and rarely contended, such as
-// tree nodes. The hint lets the runtime pick a lock that is cheap to create.
-using OmpNodeLock = HintedOmpLock<omp_sync_hint_uncontended>;
+using OmpLock = BasicOmpLock<LockUse::kGeneral>;
+using OmpNodeLock = BasicOmpLock<LockUse::kUncontended>;
 
 // Holds a lock for the lifetime of the guard.
 template <typename Lock>
