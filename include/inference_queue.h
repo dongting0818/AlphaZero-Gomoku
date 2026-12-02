@@ -6,14 +6,15 @@
 #include <deque>
 #include <exception>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 #include "game_position.h"
 #include "policy_value_network.h"
 
 // Collects evaluation requests from worker threads into batched evaluator calls.
-// Waiting threads poll instead of sleeping on condition variables.
+// The queue has no thread of its own: one thread calls Run() to batch and
+// evaluate while the workers submit positions through their clients. Waiting
+// threads poll instead of sleeping on condition variables.
 class InferenceQueue {
  public:
   class Client;
@@ -34,6 +35,10 @@ class InferenceQueue {
   // Registers a worker client with the queue.
   Client Connect();
 
+  // Batches and evaluates requests on the calling thread. Returns once every
+  // client has disconnected.
+  void Run();
+
   Stats stats() const;
 
  private:
@@ -41,7 +46,6 @@ class InferenceQueue {
 
   Evaluation Evaluate(const GamePosition& position);
   void Disconnect();
-  void Run();
   bool WaitForBatch(std::vector<Request*>& batch);
   void EvaluateBatch(const std::vector<Request*>& batch);
   bool IsBatchReady() const;
@@ -54,15 +58,12 @@ class InferenceQueue {
   mutable std::mutex mutex_;
   std::deque<Request*> pending_;
   int clients_ = 0;
-  bool closing_ = false;
   std::exception_ptr error_;
   Stats stats_;
 
-  // Counts queued requests, disconnects, and shutdown. Updated under `mutex_`
-  // and polled by the evaluator thread to notice changes without locking.
+  // Counts queued requests and disconnects. Updated under `mutex_` and polled
+  // by the evaluating thread to notice changes without locking.
   std::atomic<std::int64_t> events_{0};
-
-  std::thread evaluator_thread_;
 };
 
 // Worker handle for submitting positions to an InferenceQueue.

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "inference_queue.h"
+#include "thread_pool.h"
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -67,27 +68,6 @@ class SpinLock {
 
  private:
   std::atomic<bool> locked_{false};
-};
-
-// RAII container that joins all spawned threads on destruction.
-class ThreadGroup {
- public:
-  explicit ThreadGroup(size_t capacity) { threads_.reserve(capacity); }
-
-  ThreadGroup(const ThreadGroup&) = delete;
-  ThreadGroup& operator=(const ThreadGroup&) = delete;
-
-  ~ThreadGroup() {
-    for (std::thread& thread : threads_) thread.join();
-  }
-
-  template <typename Function>
-  void Spawn(Function&& function) {
-    threads_.emplace_back(std::forward<Function>(function));
-  }
-
- private:
-  std::vector<std::thread> threads_;
 };
 
 // Validation rule pairing a predicate, error message, and default resetter.
@@ -437,25 +417,26 @@ std::vector<MoveVisits> MCTS::Search(const GamePosition& position,
            options_.num_playouts;
   };
 
-  // Run worker threads and capture the first evaluator error, if any.
+  // Run the workers on pooled threads while this thread batches inference for
+  // them, and capture the first evaluator error, if any.
   std::mutex error_mutex;
   std::exception_ptr first_error;
 
-  {
-    ThreadGroup threads(num_workers);
-    for (int i = 0; i < num_workers; ++i) {
-      threads.Spawn([&, worker = &workers[i],
-                     client = std::move(clients[i])]() mutable {
+  ThreadPool::Shared().Run(
+      num_workers,
+      [&](int index) {
+        // Leaving this block disconnects the worker from the queue.
+        InferenceQueue::Client client = std::move(clients[index]);
+        Worker& worker = workers[index];
         try {
-          while (claim_playout()) worker->Playout(client);
+          while (claim_playout()) worker.Playout(client);
         } catch (...) {
           std::lock_guard lock(error_mutex);
           if (!first_error) first_error = std::current_exception();
           stop.store(true, std::memory_order_relaxed);
         }
-      });
-    }
-  }
+      },
+      [&] { queue.Run(); });
 
   if (first_error) {
     Reset();

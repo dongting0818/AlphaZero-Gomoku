@@ -22,19 +22,9 @@ InferenceQueue::InferenceQueue(PolicyValueEvaluator& evaluator, int batch_size,
                                std::chrono::microseconds timeout)
     : evaluator_(evaluator),
       batch_size_(static_cast<size_t>(batch_size)),
-      timeout_(timeout),
-      evaluator_thread_([this] { Run(); }) {}
+      timeout_(timeout) {}
 
-InferenceQueue::~InferenceQueue() {
-  {
-    std::lock_guard lock(mutex_);
-    assert(clients_ == 0 && pending_.empty());
-    closing_ = true;
-    ++events_;
-  }
-
-  evaluator_thread_.join();
-}
+InferenceQueue::~InferenceQueue() { assert(clients_ == 0 && pending_.empty()); }
 
 InferenceQueue::Client InferenceQueue::Connect() {
   std::lock_guard lock(mutex_);
@@ -57,7 +47,7 @@ Evaluation InferenceQueue::Evaluate(const GamePosition& position) {
     ++events_;
   }
 
-  // Poll until the evaluator thread has published this request's result.
+  // Poll until the evaluating thread has published this request's result.
   SpinWait wait;
   while (!request.done.load()) wait.Pause();
 
@@ -89,7 +79,7 @@ void InferenceQueue::Run() {
 }
 
 // Fills `batch` with up to `batch_size_` requests once a batch is ready or the
-// oldest request has timed out. Returns false when the queue is shutting down.
+// oldest request has timed out. Returns false when all clients have left.
 bool InferenceQueue::WaitForBatch(std::vector<Request*>& batch) {
   using Clock = std::chrono::steady_clock;
   batch.clear();
@@ -106,7 +96,7 @@ bool InferenceQueue::WaitForBatch(std::vector<Request*>& batch) {
 
       std::lock_guard lock(mutex_);
       if (pending_.empty()) {
-        if (closing_) return false;
+        if (clients_ == 0) return false;
         deadline = Clock::time_point::max();
       } else {
         deadline = pending_.front()->enqueued + timeout_;
