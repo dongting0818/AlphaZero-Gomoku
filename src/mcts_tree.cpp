@@ -3,13 +3,13 @@
 #include <omp.h>
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <utility>
 #include <vector>
 
 #include "omp_sync.h"
@@ -20,58 +20,67 @@ namespace mcts_internal {
 
 namespace {
 
-// Shared-tree MCTS node protected by a per-node OpenMP lock, tracking in-flight
-// `pending_visits` for Virtual Loss / WU-UCT exploration.
+enum class ExpandState : std::uint8_t {
+  kUnexpanded = 0,
+  kExpanding = 1,
+  kExpanded = 2,
+};
+
+// Lock-free shared-tree MCTS node using std::atomic statistics and a CAS-gated
+// expansion state to publish `children` and `child_count`.
 struct TreeNode {
   TreeNode* parent = nullptr;
   Action action = kNoAction;
-  int visits = 0;
-  std::int64_t twice_wins = 0;  // win = +2, draw = +1, loss = +0
-  int pending_visits = 0;
 
-  OmpNodeLock lock;
+  std::atomic<int> visits{0};
+  std::atomic<std::int64_t> twice_wins{0};  // win = +2, draw = +1, loss = +0
+  std::atomic<int> pending_visits{0};
+
+  std::atomic<ExpandState> expand_state{ExpandState::kUnexpanded};
   std::unique_ptr<TreeNode[]> children;
   int child_count = 0;
 
-  // Node statistics are guarded by the parent's lock (or own lock for root).
-  OmpNodeLock& stats_lock() { return parent ? parent->lock : lock; }
-
   float WinRate() const {
-    if (visits == 0) return 0.0f;
+    const int visit_count = visits.load(std::memory_order_relaxed);
+    if (visit_count == 0) return 0.0f;
 
-    return static_cast<float>(twice_wins) /
-           static_cast<float>(kWinScore * visits);
+    const std::int64_t score = twice_wins.load(std::memory_order_relaxed);
+    return static_cast<float>(score) /
+           static_cast<float>(kWinScore * visit_count);
   }
 };
 
 // Returns effective visit count used in the UCT exploration term.
-float ExplorationCount(const TreeNode& node, const SearchOptions& options) {
+float ExplorationCount(int visits, int pending, const SearchOptions& options) {
   switch (options.tree_mode) {
     case TreeMode::kVirtualLoss:
-      return static_cast<float>(node.visits) +
-             options.virtual_loss * static_cast<float>(node.pending_visits);
+      return static_cast<float>(visits) +
+             options.virtual_loss * static_cast<float>(pending);
     case TreeMode::kWuUct:
-      return static_cast<float>(node.visits + node.pending_visits);
+      return static_cast<float>(visits + pending);
     case TreeMode::kNone:
       break;
   }
 
-  return static_cast<float>(node.visits);
+  return static_cast<float>(visits);
 }
 
 // Returns effective win rate used in the UCT exploitation term.
-float ExploitationValue(const TreeNode& node, const SearchOptions& options) {
+float ExploitationValue(int visits, std::int64_t twice_wins, int pending,
+                        const SearchOptions& options) {
   if (options.tree_mode == TreeMode::kVirtualLoss) {
-    const float denom =
-        static_cast<float>(node.visits) +
-        options.virtual_loss * static_cast<float>(node.pending_visits);
+    const float denom = static_cast<float>(visits) +
+                        options.virtual_loss * static_cast<float>(pending);
     if (denom <= 0.0f) return 0.0f;
 
-    return static_cast<float>(node.twice_wins) /
+    return static_cast<float>(twice_wins) /
            (static_cast<float>(kWinScore) * denom);
   }
 
-  return node.WinRate();
+  if (visits == 0) return 0.0f;
+
+  return static_cast<float>(twice_wins) /
+         static_cast<float>(kWinScore * visits);
 }
 
 // Picks the child with the highest UCT value under the current tree mode.
@@ -79,19 +88,24 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
                     const SearchOptions& options) {
   assert(node.child_count > 0);
 
-  TreeNode* best_child = nullptr;
+  TreeNode* best_child = &node.children[0];
   float best_uct = -std::numeric_limits<float>::infinity();
   const float log_parent_visits =
       parent_count > 1.0f ? std::log(parent_count) : 0.0f;
 
   for (int i = 0; i < node.child_count; ++i) {
     TreeNode& child = node.children[i];
-    const float child_count = ExplorationCount(child, options);
+    const int visits = child.visits.load(std::memory_order_relaxed);
+    const int pending = child.pending_visits.load(std::memory_order_relaxed);
+    const float child_count = ExplorationCount(visits, pending, options);
     if (child_count <= 0.0f) return &child;
 
+    const std::int64_t twice_wins =
+        child.twice_wins.load(std::memory_order_relaxed);
     const float exploration =
         options.c_uct * std::sqrt(log_parent_visits / child_count);
-    const float uct = ExploitationValue(child, options) + exploration;
+    const float uct =
+        ExploitationValue(visits, twice_wins, pending, options) + exploration;
 
     if (uct > best_uct) {
       best_uct = uct;
@@ -119,74 +133,56 @@ std::unique_ptr<TreeNode[]> BuildChildren(TreeNode* parent,
   return children;
 }
 
-// Traverses from `root` to a leaf, marking pending visits along `path`.
+// Traverses from `root` to a leaf, atomically marking pending visits on `path`.
 TreeNode* Selection(TreeNode* root, GamePosition& sim,
-                    const SearchOptions& options, std::vector<TreeNode*>& path,
-                    bool& should_expand) {
+                    const SearchOptions& options,
+                    std::vector<TreeNode*>& path) {
   TreeNode* node = root;
+  root->pending_visits.fetch_add(1, std::memory_order_relaxed);
   path.push_back(node);
 
-  // Acquire root lock once for both root pending update and first child pick.
-  float parent_count = 0.0f;
-  TreeNode* child = nullptr;
-  {
-    OmpLockGuard guard(root->lock);
-    parent_count = ExplorationCount(*root, options);
-    ++root->pending_visits;
+  while (node->expand_state.load(std::memory_order_acquire) ==
+         ExpandState::kExpanded) {
+    if (node->child_count == 0) break;
 
-    if (root->child_count > 0) {
-      child = BestChild(*root, parent_count, options);
-      parent_count = ExplorationCount(*child, options);
-      should_expand = (child->visits > 0);
-      ++child->pending_visits;
-    }
-  }
+    const int visits = node->visits.load(std::memory_order_relaxed);
+    const int pending = node->pending_visits.load(std::memory_order_relaxed);
+    const float parent_count = ExplorationCount(visits, pending, options);
 
-  if (!child) return node;
+    TreeNode* child = BestChild(*node, parent_count, options);
+    child->pending_visits.fetch_add(1, std::memory_order_relaxed);
 
-  sim.PlayMove(child->action);
-  node = child;
-  path.push_back(node);
-
-  while (true) {
-    TreeNode* next = nullptr;
-    {
-      OmpLockGuard guard(node->lock);
-      if (node->child_count == 0) break;
-
-      next = BestChild(*node, parent_count, options);
-      parent_count = ExplorationCount(*next, options);
-      should_expand = (next->visits > 0);
-      ++next->pending_visits;
-    }
-
-    sim.PlayMove(next->action);
-    node = next;
+    sim.PlayMove(child->action);
+    node = child;
     path.push_back(node);
   }
 
   return node;
 }
 
-// Expands `leaf` under lock; records a collision if another thread beat us.
+// Claims expansion via CAS; records a collision if another thread beat us.
 TreeNode* Expansion(TreeNode* leaf, GamePosition& sim,
-                    std::vector<TreeNode*>& path, SearchTiming& local_timing) {
-  int count = 0;
-  auto children = BuildChildren(leaf, sim, count);
-  if (count == 0) return leaf;
-
-  OmpLockGuard guard(leaf->lock);
-  if (leaf->child_count > 0) {
+                    std::vector<TreeNode*>& path, SearchTiming& local_timing,
+                    SearchTiming* timer_ptr) {
+  ExpandState expected = ExpandState::kUnexpanded;
+  if (!leaf->expand_state.compare_exchange_strong(
+          expected, ExpandState::kExpanding, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
     ++local_timing.collisions;
     return leaf;
   }
 
-  leaf->children = std::move(children);
+  PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
+  int count = 0;
+  leaf->children = BuildChildren(leaf, sim, count);
   leaf->child_count = count;
+  leaf->expand_state.store(ExpandState::kExpanded, std::memory_order_release);
   local_timing.nodes_allocated += count;
 
+  if (count == 0) return leaf;
+
   TreeNode* child = &leaf->children[0];
-  ++child->pending_visits;
+  child->pending_visits.fetch_add(1, std::memory_order_relaxed);
   sim.PlayMove(child->action);
   path.push_back(child);
 
@@ -198,22 +194,19 @@ int Simulation(const GamePosition& position, Rng& rng) {
   return Rollout(position, rng);
 }
 
-// Propagates `score` back along `path` and clears pending visits.
+// Atomically propagates `score` back along `path` and clears pending visits.
 void Backpropagation(const std::vector<TreeNode*>& path, int score) {
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
     TreeNode& current = **it;
-    {
-      OmpLockGuard guard(current.stats_lock());
-      --current.pending_visits;
-      ++current.visits;
-      current.twice_wins += score;
-    }
+    current.pending_visits.fetch_sub(1, std::memory_order_relaxed);
+    current.twice_wins.fetch_add(score, std::memory_order_relaxed);
+    current.visits.fetch_add(1, std::memory_order_relaxed);
 
     score = kWinScore - score;
   }
 }
 
-// Executes one full MCTS playout on the shared locked tree.
+// Executes one full MCTS playout on the lock-free shared tree.
 void RunPlayout(TreeNode& root, const GamePosition& position,
                 const SearchOptions& options, Rng& rng,
                 std::vector<TreeNode*>& path, SearchTiming& local_timing,
@@ -222,18 +215,17 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
   path.clear();
 
   TreeNode* node = nullptr;
-  bool should_expand = false;
 
   // 1. Selection
   {
     PhaseTimer timer(timer_ptr, &SearchTiming::selection_ms);
-    node = Selection(&root, sim, options, path, should_expand);
+    node = Selection(&root, sim, options, path);
   }
 
   // 2. Expansion
-  if (!sim.is_terminal() && should_expand) {
-    PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
-    node = Expansion(node, sim, path, local_timing);
+  if (!sim.is_terminal() &&
+      node->visits.load(std::memory_order_relaxed) > 0) {
+    node = Expansion(node, sim, path, local_timing, timer_ptr);
   }
 
   // 3. Simulation
@@ -254,9 +246,12 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
 
 #ifndef NDEBUG
 int CountPending(const TreeNode& node) {
-  int total = node.pending_visits;
-  for (int i = 0; i < node.child_count; ++i) {
-    total += CountPending(node.children[i]);
+  int total = node.pending_visits.load(std::memory_order_relaxed);
+  if (node.expand_state.load(std::memory_order_acquire) ==
+      ExpandState::kExpanded) {
+    for (int i = 0; i < node.child_count; ++i) {
+      total += CountPending(node.children[i]);
+    }
   }
   return total;
 }
@@ -276,6 +271,7 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
     int count = 0;
     root.children = BuildChildren(&root, position, count);
     root.child_count = count;
+    root.expand_state.store(ExpandState::kExpanded, std::memory_order_release);
     root_nodes += count;
   }
 
@@ -329,7 +325,9 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
 
   for (int i = 0; i < root.child_count; ++i) {
     const TreeNode& child = root.children[i];
-    stats.push_back({child.action, child.visits, child.WinRate()});
+    stats.push_back({child.action,
+                     child.visits.load(std::memory_order_relaxed),
+                     child.WinRate()});
   }
 
   return stats;
