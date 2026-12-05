@@ -15,6 +15,20 @@ endif()
 # Build bundled third-party dependencies (GLFW and Dear ImGui).
 add_subdirectory(third_party)
 
+find_package(OpenMP REQUIRED)
+
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+check_cxx_source_compiles("
+  #include <omp.h>
+  int main() {
+    omp_lock_t lock;
+    omp_init_lock_with_hint(&lock, omp_sync_hint_uncontended);
+    omp_destroy_lock(&lock);
+    return 0;
+  }" GOMOKU_OMP_LOCK_HINTS)
+unset(CMAKE_REQUIRED_LIBRARIES)
+
 find_package(OpenGL REQUIRED)
 
 # Pure C++ core library (rules, game state, file I/O, MCTS, simulation).
@@ -28,6 +42,9 @@ add_library(gomoku_core STATIC
   src/game_record.cpp
   src/match.cpp
   src/mcts.cpp
+  src/mcts_leaf.cpp
+  src/mcts_root.cpp
+  src/mcts_tree.cpp
   src/replay_controller.cpp
   src/rng.cpp
   src/rollout.cpp
@@ -36,6 +53,10 @@ add_library(gomoku_core STATIC
 )
 target_include_directories(gomoku_core PUBLIC include)
 target_compile_options(gomoku_core PRIVATE -Wall -Wextra)
+target_link_libraries(gomoku_core PUBLIC OpenMP::OpenMP_CXX)
+if (GOMOKU_OMP_LOCK_HINTS)
+  target_compile_definitions(gomoku_core PUBLIC GOMOKU_OMP_LOCK_HINTS)
+endif()
 
 # Main executable (GUI by default, headless with --simulation).
 add_executable(gomoku

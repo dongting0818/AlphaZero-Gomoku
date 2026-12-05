@@ -448,6 +448,61 @@ void MctsSearchAndTactics() {
   }
 }
 
+void ParallelMctsStrategies() {
+  struct Case {
+    ParallelStrategy strategy;
+    TreeMode mode;
+  };
+  const Case cases[] = {
+      {ParallelStrategy::kTree, TreeMode::kNone},
+      {ParallelStrategy::kTree, TreeMode::kVirtualLoss},
+      {ParallelStrategy::kTree, TreeMode::kWuUct},
+      {ParallelStrategy::kRoot, TreeMode::kNone},
+      {ParallelStrategy::kLeaf, TreeMode::kNone},
+  };
+
+  for (const Case& c : cases) {
+    SearchOptions opts;
+    opts.parallel_strategy = c.strategy;
+    opts.tree_mode = c.mode;
+    opts.threads = 4;
+    opts.playouts = 400;
+
+    MCTS mcts(opts, 4242);
+    SearchTiming timing;
+    const auto stats = mcts.Search(GamePosition(), &timing);
+    CHECK(stats.size() == kActionCount);
+    CHECK(timing.playouts == 400);
+    CHECK(timing.nodes_allocated >= kActionCount + 1);
+    const int total_visits = std::accumulate(
+        stats.begin(), stats.end(), 0,
+        [](int sum, const MoveStats& m) { return sum + m.visits; });
+    CHECK(total_visits == 400);
+
+    SearchOptions win_opts = opts;
+    win_opts.playouts = 2000;
+    MCTS win_mcts(win_opts, 777);
+    const auto win_stats = win_mcts.Search(PositionBeforeWin(Player::kBlack));
+    const auto best = std::max_element(
+        win_stats.begin(), win_stats.end(),
+        [](const MoveStats& a, const MoveStats& b) {
+          return a.visits < b.visits;
+        });
+    CHECK(best != win_stats.end());
+    CHECK(best->action == ToAction(7, 4));
+    CHECK(Near(best->win_rate, 1.0f));
+
+    SearchOptions time_opts = opts;
+    time_opts.search_limit = SearchLimit::kThinkTime;
+    time_opts.think_time_ms = 20;
+    MCTS time_mcts(time_opts, 888);
+    SearchTiming time_timing;
+    const auto time_stats = time_mcts.Search(GamePosition(), &time_timing);
+    CHECK(time_stats.size() == kActionCount);
+    CHECK(time_timing.playouts > 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -460,6 +515,7 @@ int main() {
       {"saved game files", SavedGameFiles},
       {"rollout behavior", RolloutBehavior},
       {"mcts search and tactics", MctsSearchAndTactics},
+      {"parallel mcts strategies", ParallelMctsStrategies},
   };
 
   int failures = 0;
