@@ -12,7 +12,6 @@
 #include "file_manager.h"
 #include "grid.h"
 #include "imgui.h"
-#include "policy_value_network.h"
 
 #include <GLFW/glfw3.h>
 
@@ -89,12 +88,7 @@ void App::StartGame(Game::Mode mode) {
   WaitForAI();
 
   try {
-    std::shared_ptr<PolicyValueEvaluator> evaluator;
-    if (mode != Game::Mode::kPlayerVsPlayer) {
-      evaluator = std::make_shared<PolicyValueNetwork>("model/alpha-zero.pt");
-    }
-
-    match_ = std::make_unique<Match>(config_, mode, std::move(evaluator));
+    match_ = std::make_unique<Match>(config_, mode);
     ai_error_msg_.clear();
     return_to_menu_requested_ = false;
     finished_record_.reset();
@@ -604,10 +598,12 @@ void App::DrawSettings() {
 
   ImGui::Spacing();
   ImGui::Separator();
-  ImGui::TextUnformatted("AI search settings");
+  ImGui::TextUnformatted("AI search settings (Pure MCTS)");
   ImGui::TextDisabled("Player vs AI uses AI Player 1 settings.");
-  ImGui::TextDisabled(
-      "Set temperature or num_sampling_moves to 0 to disable sampling.");
+
+  constexpr const char* kLimitLabels[] = {"Playouts", "Think time (ms)"};
+  constexpr const char* kStrategyLabels[] = {"Tree", "Root", "Leaf"};
+  constexpr const char* kTreeModeLabels[] = {"None", "Virtual Loss", "WU-UCT"};
 
   bool valid_ai_options = true;
   for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
@@ -617,25 +613,57 @@ void App::DrawSettings() {
     ImGui::TextUnformatted(name);
 
     auto& options = settings_ai_options_[static_cast<size_t>(player)];
-    ImGui::SetNextItemWidth(160.0f);
-    ImGui::InputInt("num_playouts", &options.num_playouts);
-    ImGui::SetNextItemWidth(160.0f);
-    ImGui::InputFloat("c_puct", &options.c_puct, 0.1f, 1.0f, "%.6g");
-    ImGui::SetNextItemWidth(160.0f);
-    ImGui::InputFloat("temperature", &options.temperature, 0.1f, 1.0f, "%.6g");
-    ImGui::SetNextItemWidth(160.0f);
-    ImGui::InputInt("num_sampling_moves", &options.num_sampling_moves);
 
-    valid_ai_options = valid_ai_options && options.IsValid();
+    int limit_index = static_cast<int>(options.search_limit);
+    ImGui::SetNextItemWidth(160.0f);
+    if (ImGui::Combo("search_limit", &limit_index, kLimitLabels, 2)) {
+      options.search_limit = static_cast<SearchLimit>(limit_index);
+    }
+
+    ImGui::SetNextItemWidth(160.0f);
+    if (options.search_limit == SearchLimit::kPlayouts) {
+      ImGui::InputInt("playouts", &options.playouts);
+    } else {
+      ImGui::InputInt("think_time_ms", &options.think_time_ms);
+    }
+
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::InputFloat("c_uct", &options.c_uct, 0.1f, 1.0f, "%.6g");
+
+    int strategy_index = static_cast<int>(options.parallel_strategy);
+    ImGui::SetNextItemWidth(160.0f);
+    if (ImGui::Combo("parallel_strategy", &strategy_index, kStrategyLabels,
+                     3)) {
+      options.parallel_strategy =
+          static_cast<ParallelStrategy>(strategy_index);
+    }
+
+    if (options.parallel_strategy == ParallelStrategy::kTree) {
+      int mode_index = static_cast<int>(options.tree_mode);
+      ImGui::SetNextItemWidth(160.0f);
+      if (ImGui::Combo("tree_mode", &mode_index, kTreeModeLabels, 3)) {
+        options.tree_mode = static_cast<TreeMode>(mode_index);
+      }
+      if (options.tree_mode == TreeMode::kVirtualLoss) {
+        ImGui::SetNextItemWidth(160.0f);
+        ImGui::InputFloat("virtual_loss", &options.virtual_loss, 0.5f, 1.0f,
+                          "%.6g");
+      }
+    }
+
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::InputInt("threads", &options.threads);
+
+    const auto errors = options.Validate();
+    if (!errors.empty()) {
+      valid_ai_options = false;
+      for (const std::string& error : errors) {
+        ImGui::TextColored({1.0f, 0.25f, 0.25f, 1.0f}, "%s", error.c_str());
+      }
+    }
+
     ImGui::PopID();
     ImGui::Spacing();
-  }
-
-  if (!valid_ai_options) {
-    ImGui::TextColored({1.0f, 0.25f, 0.25f, 1.0f},
-                       "Requires num_playouts > 0, c_puct > 0, temperature >= 0, "
-                       "and num_sampling_moves in 0..%d.",
-                       kActionCount);
   }
 
   ImGui::Spacing();

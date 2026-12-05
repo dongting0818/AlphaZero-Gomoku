@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -11,26 +12,48 @@
 
 #include "key_value.h"
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
 namespace {
 
 constexpr std::string_view ConfigPrefix(AIPlayerId player) {
   return player == AIPlayerId::kPlayer1 ? "ai_player_1_" : "ai_player_2_";
 }
 
-// Visits each SearchOptions field with its config key name.
+// Visits each SearchOptions field with its gomoku.cfg key name.
 template <typename Visitor>
 void ForEachSearchOption(Visitor&& visit) {
-  visit("num_playouts", &SearchOptions::num_playouts);
-  visit("c_puct", &SearchOptions::c_puct);
-  visit("temperature", &SearchOptions::temperature);
-  visit("num_sampling_moves", &SearchOptions::num_sampling_moves);
+  visit("playouts", &SearchOptions::playouts);
+  visit("c_uct", &SearchOptions::c_uct);
+  visit("search_limit", &SearchOptions::search_limit);
+  visit("think_time_ms", &SearchOptions::think_time_ms);
+  visit("parallel_strategy", &SearchOptions::parallel_strategy);
+  visit("tree_mode", &SearchOptions::tree_mode);
+  visit("virtual_loss", &SearchOptions::virtual_loss);
+  visit("threads", &SearchOptions::threads);
 }
 
-std::optional<int> ParseNumber(const std::string& text, int*) {
+template <typename Enum, size_t N>
+std::optional<Enum> ParseEnum(const std::string& text,
+                              const char* const (&names)[N]) {
+  for (size_t i = 0; i < N; ++i) {
+    if (names[i] == text) return static_cast<Enum>(i);
+  }
+  return std::nullopt;
+}
+
+std::optional<SearchLimit> ParseValue(const std::string& text, SearchLimit*) {
+  return ParseEnum<SearchLimit>(text, kSearchLimitNames);
+}
+
+std::optional<ParallelStrategy> ParseValue(const std::string& text,
+                                           ParallelStrategy*) {
+  return ParseEnum<ParallelStrategy>(text, kParallelStrategyNames);
+}
+
+std::optional<TreeMode> ParseValue(const std::string& text, TreeMode*) {
+  return ParseEnum<TreeMode>(text, kTreeModeNames);
+}
+
+std::optional<int> ParseValue(const std::string& text, int*) {
   try {
     size_t parsed = 0;
     const int value = std::stoi(text, &parsed);
@@ -40,7 +63,7 @@ std::optional<int> ParseNumber(const std::string& text, int*) {
   return std::nullopt;
 }
 
-std::optional<float> ParseNumber(const std::string& text, float*) {
+std::optional<float> ParseValue(const std::string& text, float*) {
   char* end = nullptr;
   errno = 0;
   const float value = std::strtof(text.c_str(), &end);
@@ -51,23 +74,32 @@ std::optional<float> ParseNumber(const std::string& text, float*) {
   return std::nullopt;
 }
 
-// Parses a single AI search option, falling back to default if invalid.
+void WriteValue(std::ostream& out, int value) { out << value; }
+void WriteValue(std::ostream& out, float value) { out << value; }
+
+void WriteValue(std::ostream& out, SearchLimit value) {
+  out << kSearchLimitNames[static_cast<size_t>(value)];
+}
+
+void WriteValue(std::ostream& out, ParallelStrategy value) {
+  out << kParallelStrategyNames[static_cast<size_t>(value)];
+}
+
+void WriteValue(std::ostream& out, TreeMode value) {
+  out << kTreeModeNames[static_cast<size_t>(value)];
+}
+
 void ParseSearchOption(std::string_view name, const std::string& text,
                        SearchOptions& options) {
   ForEachSearchOption([&](std::string_view option_name, auto member) {
     if (option_name != name) return;
     auto& field = options.*member;
-    const auto value = ParseNumber(text, &field);
+    const auto value = ParseValue(text, &field);
     field = value ? *value : SearchOptions{}.*member;
-    if (!options.IsValid()) field = SearchOptions{}.*member;
   });
 }
 
 }  // namespace
-
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
 
 void WriteAIOptions(std::ostream& out, AIPlayerId player,
                     const SearchOptions& options) {
@@ -77,7 +109,9 @@ void WriteAIOptions(std::ostream& out, AIPlayerId player,
   out.precision(std::numeric_limits<float>::max_digits10);
 
   ForEachSearchOption([&](std::string_view name, auto member) {
-    out << ConfigPrefix(player) << name << " = " << options.*member << '\n';
+    out << ConfigPrefix(player) << name << " = ";
+    WriteValue(out, options.*member);
+    out << '\n';
   });
 
   out.flags(flags);
@@ -113,6 +147,8 @@ Configuration::Configuration() {
       }
     }
   }
+
+  for (SearchOptions& options : ai_options_) options = options.Sanitized();
 }
 
 void Configuration::Save() const {
@@ -131,9 +167,7 @@ void Configuration::Save() const {
 }
 
 bool Configuration::undo_enabled() const { return undo_enabled_; }
-
 bool Configuration::time_limit_enabled() const { return time_limit_enabled_; }
-
 int Configuration::time_limit_seconds() const { return time_limit_seconds_; }
 
 const SearchOptions& Configuration::ai_options(AIPlayerId player) const {
@@ -152,8 +186,7 @@ void Configuration::set_time_limit_seconds(int seconds) {
 
 void Configuration::set_ai_options(AIPlayerId player, SearchOptions options) {
   if (!options.IsValid()) {
-    throw std::invalid_argument(
-        "AI settings require valid search and move sampling options");
+    throw std::invalid_argument("AI configuration requires valid SearchOptions");
   }
   ai_options_[static_cast<size_t>(player)] = options;
 }

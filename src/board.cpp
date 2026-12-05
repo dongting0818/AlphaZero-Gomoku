@@ -31,6 +31,14 @@ std::vector<Action> Board::LegalActions() const {
   return actions;
 }
 
+int Board::FillLegalActions(std::array<Action, kActionCount>& out) const {
+  int count = 0;
+  for (Action action = 0; action < kActionCount; ++action) {
+    if (cells_[action] == Cell::kEmpty) out[count++] = action;
+  }
+  return count;
+}
+
 bool Board::CheckWin(Action action, Player player) const {
   assert(IsValidAction(action));
   if (cells_[action] != ToCell(player)) return false;

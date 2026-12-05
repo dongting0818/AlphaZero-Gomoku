@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <stdexcept>
-#include <utility>
 
 namespace {
 
@@ -22,29 +21,21 @@ Seats DefaultSeats(Game::Mode mode) {
   return {};
 }
 
-Match::Match(const Configuration& config, Game::Mode mode, Seats seats,
-             std::shared_ptr<PolicyValueEvaluator> evaluator)
+Match::Match(const Configuration& config, Game::Mode mode, Seats seats)
     : game_(config, mode), seats_(seats) {
   for (Player color : {Player::kBlack, Player::kWhite}) {
     assert(seats_[Index(color)].has_value() == game_.IsAIPlayer(color));
     if (const auto id = seats_[Index(color)]) {
       players_[Index(color)] =
-          std::make_unique<AIPlayer>(evaluator, config.ai_options(*id));
+          std::make_unique<AIPlayer>(config.ai_options(*id));
     }
   }
 }
 
-Match::Match(const Configuration& config, Game::Mode mode,
-             std::shared_ptr<PolicyValueEvaluator> evaluator)
-    : Match(config, mode, DefaultSeats(mode), std::move(evaluator)) {}
+Match::Match(const Configuration& config, Game::Mode mode)
+    : Match(config, mode, DefaultSeats(mode)) {}
 
-bool Match::Play(Action action) {
-  if (!game_.TryPlaceStone(action)) return false;
-  for (auto& player : players_) {
-    if (player) player->ObserveMove(action);
-  }
-  return true;
-}
+bool Match::Play(Action action) { return game_.TryPlaceStone(action); }
 
 std::optional<Action> Match::Think(SearchTiming* timing) {
   assert(IsAITurn());
@@ -66,20 +57,4 @@ bool Match::IsAITurn() const {
 
 std::optional<AIPlayerId> Match::seat(Player color) const {
   return seats_[Index(color)];
-}
-
-void Match::Undo() {
-  game_.Undo();
-  ResetAIs();
-}
-
-void Match::Restart() {
-  game_.Start();
-  ResetAIs();
-}
-
-void Match::ResetAIs() {
-  for (auto& player : players_) {
-    if (player) player->Reset();
-  }
 }

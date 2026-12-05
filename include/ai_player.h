@@ -1,18 +1,16 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <random>
 
 #include "mcts.h"
+#include "rollout.h"
 
-// Selects moves for an AI player using MCTS.
+// Selects moves for an AI player using pure MCTS.
 class AIPlayer {
  public:
-  explicit AIPlayer(std::shared_ptr<PolicyValueEvaluator> evaluator,
-                    SearchOptions options = {},
-                    std::optional<std::uint32_t> random_seed = std::nullopt);
+  explicit AIPlayer(SearchOptions options = {},
+                    std::optional<std::uint64_t> seed = std::nullopt);
 
   AIPlayer(const AIPlayer&) = delete;
   AIPlayer& operator=(const AIPlayer&) = delete;
@@ -22,14 +20,9 @@ class AIPlayer {
   std::optional<Action> PickMove(const GamePosition& position,
                                  SearchTiming* timing = nullptr);
 
-  // Advances the search tree after `action` is played on the board.
-  void ObserveMove(Action action);
-
-  // Resets the search tree.
-  void Reset();
+  const SearchOptions& options() const { return mcts_.options(); }
 
  private:
-  std::shared_ptr<PolicyValueEvaluator> evaluator_;
   MCTS mcts_;
-  std::mt19937 random_;
+  FastRng rng_;
 };

@@ -4,7 +4,7 @@
 #include <ostream>
 #include <string>
 
-#include "mcts.h"
+#include "search_options.h"
 
 // Identifies an AI player slot in configuration.
 enum class AIPlayerId { kPlayer1, kPlayer2 };

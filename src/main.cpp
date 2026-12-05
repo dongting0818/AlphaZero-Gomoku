@@ -1,14 +1,12 @@
 #include <charconv>
 #include <exception>
 #include <iostream>
-#include <memory>
 #include <optional>
 #include <string_view>
 #include <system_error>
 
 #include "app.h"
 #include "configuration.h"
-#include "policy_value_network.h"
 #include "simulation.h"
 
 namespace {
@@ -20,7 +18,6 @@ void PrintUsage(std::ostream& out) {
          "                    n must be a positive integer. Logs: logs/\n";
 }
 
-// Parses a positive integer game count.
 std::optional<int> ParseGameCount(std::string_view text) {
   const char* end = text.data() + text.size();
   int value = 0;
@@ -29,17 +26,13 @@ std::optional<int> ParseGameCount(std::string_view text) {
   return value;
 }
 
-// Runs headless AI vs AI simulation using settings from gomoku.cfg.
 int RunHeadless(int num_games) {
   try {
     SimulationOptions options;
     options.num_games = num_games;
     Configuration config;
 
-    auto evaluator = std::make_shared<PolicyValueNetwork>(options.model_path);
-    const auto directory =
-        RunSimulation(options, config, evaluator, &std::cout);
-
+    const auto directory = RunSimulation(options, config, &std::cout);
     std::cout << "Simulation completed. Logs: " << directory.string() << '\n';
     return 0;
   } catch (const std::exception& error) {

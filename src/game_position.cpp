@@ -49,6 +49,11 @@ std::vector<Action> GamePosition::LegalActions() const {
   return is_terminal() ? std::vector<Action>{} : board_.LegalActions();
 }
 
+int GamePosition::FillLegalActions(
+    std::array<Action, kActionCount>& out) const {
+  return is_terminal() ? 0 : board_.FillLegalActions(out);
+}
+
 std::optional<Player> GamePosition::winner() const {
   switch (result_) {
     case PositionResult::kBlackWin:

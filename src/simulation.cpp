@@ -11,6 +11,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 
 #include "match.h"
 
@@ -19,9 +20,16 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 // Per-move durations in ms: total think time followed by the four MCTS phases.
-using Durations = std::array<double, 5>;
-constexpr std::array<const char*, 5> kTimingNames = {
-    "think", "selection", "expansion", "evaluation", "backup"};
+constexpr size_t kDurationCount = 5;
+using Durations = std::array<double, kDurationCount>;
+constexpr std::array<const char*, kDurationCount> kTimingNames = {
+    "think", "selection", "expansion", "rollout", "backup"};
+
+// Per-move search counters.
+constexpr size_t kCounterCount = 3;
+using Counters = std::array<std::int64_t, kCounterCount>;
+constexpr std::array<const char*, kCounterCount> kCounterNames = {
+    "playouts", "collisions", "nodes_allocated"};
 
 constexpr std::array<Player, 2> kColors = {Player::kBlack, Player::kWhite};
 
@@ -47,14 +55,23 @@ struct TimingStatistics {
   std::int64_t moves = 0;
   Durations total{};
   Durations maximum{};
+  Counters counter_total{};
+  Counters counter_maximum{};
 
-  void Add(const Durations& durations) { Merge({1, durations, durations}); }
+  void Add(const Durations& durations, const Counters& counters) {
+    Merge({1, durations, durations, counters, counters});
+  }
 
   void Merge(const TimingStatistics& other) {
     moves += other.moves;
     for (size_t i = 0; i < total.size(); ++i) {
       total[i] += other.total[i];
       maximum[i] = std::max(maximum[i], other.maximum[i]);
+    }
+    for (size_t i = 0; i < counter_total.size(); ++i) {
+      counter_total[i] += other.counter_total[i];
+      counter_maximum[i] =
+          std::max(counter_maximum[i], other.counter_maximum[i]);
     }
   }
 };
@@ -119,7 +136,6 @@ void RecordGame(SimulationStatistics& stats, const Seats& seats,
 // Log files
 // ---------------------------------------------------------------------------
 
-// Creates a unique timestamped directory under `root` for simulation logs.
 std::filesystem::path CreateLogDirectory(const std::filesystem::path& root) {
   std::filesystem::create_directories(root);
 
@@ -186,7 +202,20 @@ void WriteTimingStatistics(std::ostream& out, size_t player, const char* color,
   }
 }
 
-// Writes summary.txt with run metadata, AI settings, win rates, and timings.
+void WriteCounterStatistics(std::ostream& out, size_t player, const char* color,
+                            const TimingStatistics& stats) {
+  for (size_t i = 0; i < kCounterNames.size(); ++i) {
+    out << player + 1 << ',' << color << ',' << stats.moves << ','
+        << kCounterNames[i] << ',' << stats.counter_total[i] << ',';
+    if (stats.moves == 0) {
+      out << "N/A,N/A\n";
+    } else {
+      out << static_cast<double>(stats.counter_total[i]) / stats.moves << ','
+          << stats.counter_maximum[i] << '\n';
+    }
+  }
+}
+
 void WriteSummary(const std::filesystem::path& directory,
                   const SimulationOptions& options, const Configuration& config,
                   const SimulationStatistics& stats, const char* status,
@@ -197,7 +226,6 @@ void WriteSummary(const std::filesystem::path& directory,
 
   out << "status = " << status << "\nrequested_games = " << options.num_games
       << "\ncompleted_games = " << completed_games
-      << "\nmodel_path = " << options.model_path
       << "\ntime_unit = milliseconds\ntiming_scope = completed_games\n"
       << "win_rate = wins / games (draws included)\n";
   if (!error.empty()) out << "error = " << error << '\n';
@@ -235,6 +263,16 @@ void WriteSummary(const std::filesystem::path& directory,
                           PlayerTotal(stats, player).timing);
   }
 
+  out << "\n[counters]\nplayer_id,color,moves,metric,total,mean,max\n";
+  for (size_t player = 0; player < stats.size(); ++player) {
+    for (Player color : kColors) {
+      WriteCounterStatistics(out, player, ColorName(color),
+                             stats[player][Index(color)].timing);
+    }
+    WriteCounterStatistics(out, player, "all",
+                           PlayerTotal(stats, player).timing);
+  }
+
   out.close();
 }
 
@@ -269,7 +307,6 @@ void PrintProgress(std::ostream& out, int game_number, int num_games,
 // Game loop
 // ---------------------------------------------------------------------------
 
-// Plays a single game to completion and logs each move to `moves`.
 GameResult PlayGame(int game_number, Match& match, std::ostream& moves) {
   const Game& game = match.game();
   GameResult result;
@@ -285,17 +322,20 @@ GameResult PlayGame(int game_number, Match& match, std::ostream& moves) {
     const auto action = match.Think(&timing);
     const Durations durations = {Milliseconds(Clock::now() - start),
                                  timing.selection_ms, timing.expansion_ms,
-                                 timing.evaluation_ms, timing.backup_ms};
+                                 timing.rollout_ms, timing.backup_ms};
+    const Counters counters = {timing.playouts, timing.collisions,
+                               timing.nodes_allocated};
 
     if (!action || !match.Play(*action)) {
       throw std::runtime_error("AI returned no legal move");
     }
-    result.timing[player].Add(durations);
+    result.timing[player].Add(durations, counters);
 
     moves << game_number << ',' << move_number << ',' << player + 1 << ','
           << ColorName(color) << ',' << ActionRow(*action) << ','
           << ActionCol(*action);
     for (double duration : durations) moves << ',' << duration;
+    for (std::int64_t counter : counters) moves << ',' << counter;
     moves << '\n';
   }
 
@@ -307,12 +347,11 @@ GameResult PlayGame(int game_number, Match& match, std::ostream& moves) {
 
 }  // namespace
 
-std::filesystem::path RunSimulation(
-    const SimulationOptions& options, const Configuration& config,
-    std::shared_ptr<PolicyValueEvaluator> evaluator, std::ostream* progress) {
-  if (options.num_games <= 0 || !evaluator) {
-    throw std::invalid_argument(
-        "Simulation requires a positive game count and a non-null evaluator");
+std::filesystem::path RunSimulation(const SimulationOptions& options,
+                                    const Configuration& config,
+                                    std::ostream* progress) {
+  if (options.num_games <= 0) {
+    throw std::invalid_argument("Simulation requires a positive game count");
   }
 
   const auto directory = CreateLogDirectory(options.log_root);
@@ -327,7 +366,8 @@ std::filesystem::path RunSimulation(
     auto moves = OpenLog(directory / "moves.csv");
     auto games = OpenLog(directory / "games.csv");
     moves << "game,move,player_id,color,row,col,think_ms,selection_ms,"
-             "expansion_ms,evaluation_ms,backup_ms\n";
+             "expansion_ms,rollout_ms,backup_ms,playouts,collisions,"
+             "nodes_allocated\n";
     games << "game,black_player_id,white_player_id,winner_player_id,"
              "winner_color,total_moves,duration_ms\n";
     moves.flush();
@@ -336,12 +376,11 @@ std::filesystem::path RunSimulation(
     for (int index = 0; index < options.num_games; ++index) {
       const int game_number = index + 1;
 
-      // Alternate colors between AI Player 1 and AI Player 2 each game.
       const bool swapped = index % 2 == 1;
       const Seats seats = {
           swapped ? AIPlayerId::kPlayer2 : AIPlayerId::kPlayer1,
           swapped ? AIPlayerId::kPlayer1 : AIPlayerId::kPlayer2};
-      Match match(config, Game::Mode::kAIvsAI, seats, evaluator);
+      Match match(config, Game::Mode::kAIvsAI, seats);
 
       const GameResult result = PlayGame(game_number, match, moves);
       WriteGameRow(games, game_number, seats, result);
@@ -351,8 +390,7 @@ std::filesystem::path RunSimulation(
       RecordGame(stats, seats, result);
       WriteSummary(directory, options, config, stats, "running");
       if (progress) {
-        PrintProgress(*progress, game_number, options.num_games, seats,
-                      result);
+        PrintProgress(*progress, game_number, options.num_games, seats, result);
       }
     }
 

@@ -1,20 +1,20 @@
 #include "mcts.h"
 
-#include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
-#include <memory>
+#include <random>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
+#include "rollout.h"
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
 
 constexpr Action kNoAction = -1;
 
@@ -35,39 +35,39 @@ class PhaseTimer {
   }
 
  private:
-  using Clock = std::chrono::steady_clock;
   double* elapsed_ms_;
   Clock::time_point start_;
 };
 
-}  // namespace
-
-// ---------------------------------------------------------------------------
-// MCTS::TreeNode
-// ---------------------------------------------------------------------------
-
-struct MCTS::TreeNode {
+// Pure single-threaded tree node (no atomics, no locks).
+struct TreeNode {
   TreeNode* parent = nullptr;
   Action action = kNoAction;
-  std::vector<TreeNode> children;
   int visits = 0;
-  float q_value = 0.0f;
-  float prior = 0.0f;
+  std::int64_t twice_wins = 0;  // win = +2, draw = +1, loss = +0
+  std::vector<TreeNode> children;
 
-  TreeNode(TreeNode* parent, Action action, float prior)
-      : parent(parent), action(action), prior(prior) {}
+  TreeNode(TreeNode* parent, Action action) : parent(parent), action(action) {}
 
-  // Selects the child with the highest PUCT score (Q + U).
-  TreeNode* Select(float c_puct) {
+  float WinRate() const {
+    return visits > 0
+               ? static_cast<float>(twice_wins) / (2.0f * static_cast<float>(visits))
+               : 0.0f;
+  }
+
+  // Standard UCT formula: W/N + c * sqrt(ln(N_parent) / N).
+  TreeNode* SelectChild(float c_uct) {
+    assert(!children.empty());
     TreeNode* best_child = nullptr;
     float best_score = -std::numeric_limits<float>::infinity();
-    const float exploration_factor =
-        c_puct * std::sqrt(static_cast<float>(visits));
+    const float log_parent =
+        visits > 0 ? std::log(static_cast<float>(visits)) : 0.0f;
 
     for (TreeNode& child : children) {
-      const float u_value =
-          exploration_factor * child.prior / (1.0f + child.visits);
-      const float score = child.q_value + u_value;
+      if (child.visits == 0) return &child;
+      const float exploration =
+          c_uct * std::sqrt(log_parent / static_cast<float>(child.visits));
+      const float score = child.WinRate() + exploration;
       if (score > best_score) {
         best_score = score;
         best_child = &child;
@@ -76,125 +76,120 @@ struct MCTS::TreeNode {
     return best_child;
   }
 
-  // Updates visit counts and mean values along the path to the root.
-  void Backup(float leaf_value) {
-    float value = leaf_value;
+  // Expands all legal moves from `position`. Returns the number of new nodes.
+  int Expand(const GamePosition& position) {
+    std::array<Action, kActionCount> actions{};
+    const int count = position.FillLegalActions(actions);
+    children.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      children.emplace_back(this, actions[i]);
+    }
+    return count;
+  }
+
+  // Propagates `twice_wins_for_mover` up to the root, flipping each ply.
+  void Backup(int outcome) {
     for (TreeNode* node = this; node != nullptr; node = node->parent) {
       ++node->visits;
-      node->q_value +=
-          (value - node->q_value) / static_cast<float>(node->visits);
-      value = -value;
+      node->twice_wins += outcome;
+      outcome = 2 - outcome;
     }
   }
 };
 
-// ---------------------------------------------------------------------------
-// MCTS
-// ---------------------------------------------------------------------------
-
-bool SearchOptions::IsValid() const {
-  return std::isfinite(c_puct) && c_puct > 0.0f && num_playouts > 0 &&
-         std::isfinite(temperature) && temperature >= 0.0f &&
-         num_sampling_moves >= 0 && num_sampling_moves <= kActionCount;
+std::uint64_t ResolveSeed(std::optional<std::uint64_t> seed) {
+  if (seed) return *seed;
+  std::random_device rd;
+  return (static_cast<std::uint64_t>(rd()) << 32) ^
+         static_cast<std::uint64_t>(rd());
 }
 
-MCTS::MCTS(SearchOptions options) : options_(options) {
+}  // namespace
+
+MCTS::MCTS(SearchOptions options, std::optional<std::uint64_t> seed)
+    : options_(options), seed_(ResolveSeed(seed)) {
   if (!options_.IsValid()) {
-    throw std::invalid_argument(
-        "Search requires valid search and move sampling options");
+    throw std::invalid_argument("MCTS requires valid SearchOptions");
   }
-  Reset();
 }
 
 MCTS::~MCTS() = default;
 
-void MCTS::Playout(GamePosition position, PolicyValueEvaluator& evaluator,
-                   SearchTiming* timing) {
-  // 1. Selection.
-  TreeNode* node = root_.get();
-  {
-    PhaseTimer timer(timing, &SearchTiming::selection_ms);
-    while (!node->children.empty()) {
-      node = node->Select(options_.c_puct);
-      position.PlayMove(node->action);
-    }
-  }
-
-  // 2. Evaluation and expansion.
-  float leaf_value = 0.0f;
-  if (position.is_terminal()) {
-    if (position.winner().has_value()) {
-      leaf_value =
-          (*position.winner() == position.current_player()) ? 1.0f : -1.0f;
-    }
-  } else {
-    Evaluation evaluation;
-    {
-      PhaseTimer timer(timing, &SearchTiming::evaluation_ms);
-      evaluation = evaluator.Evaluate(position);
-    }
-    leaf_value = evaluation.value;
-
-    PhaseTimer timer(timing, &SearchTiming::expansion_ms);
-    const std::vector<Action> legal_actions = position.LegalActions();
-    double policy_sum = 0.0;
-    for (Action action : legal_actions) {
-      policy_sum += evaluation.policy[action];
-    }
-
-    const float uniform_prior = 1.0f / static_cast<float>(legal_actions.size());
-    node->children.reserve(legal_actions.size());
-    for (Action action : legal_actions) {
-      const float prior =
-          (policy_sum > 0.0)
-              ? static_cast<float>(evaluation.policy[action] / policy_sum)
-              : uniform_prior;
-      node->children.emplace_back(node, action, prior);
-    }
-  }
-
-  // 3. Backup.
-  PhaseTimer timer(timing, &SearchTiming::backup_ms);
-  node->Backup(-leaf_value);
-}
-
-std::vector<MoveVisits> MCTS::Search(const GamePosition& position,
-                                     PolicyValueEvaluator& evaluator,
-                                     SearchTiming* timing) {
+std::vector<MoveStats> MCTS::Search(const GamePosition& position,
+                                    SearchTiming* timing) {
   if (timing) *timing = {};
   if (position.is_terminal()) return {};
 
-  for (int i = 0; i < options_.num_playouts; ++i) {
-    Playout(position, evaluator, timing);
+  FastRng rng(seed_);
+  seed_ = rng.NextU64();
+
+  TreeNode root(nullptr, kNoAction);
+  std::int64_t nodes_allocated = 1;
+  {
+    PhaseTimer timer(timing, &SearchTiming::expansion_ms);
+    nodes_allocated += root.Expand(position);
   }
 
-  std::vector<MoveVisits> move_stats;
-  move_stats.reserve(root_->children.size());
-  for (const TreeNode& child : root_->children) {
-    move_stats.push_back(
-        {child.action, child.visits, child.prior, child.q_value});
-  }
-  return move_stats;
-}
+  const Clock::time_point deadline =
+      Clock::now() + std::chrono::milliseconds(options_.think_time_ms);
 
-void MCTS::ObserveMove(Action action) {
-  assert(IsValidAction(action));
-  const auto it = std::find_if(
-      root_->children.begin(), root_->children.end(),
-      [action](const TreeNode& child) { return child.action == action; });
-  if (it == root_->children.end()) {
-    Reset();
-    return;
+  std::int64_t completed_playouts = 0;
+  auto has_budget = [&] {
+    if (options_.search_limit == SearchLimit::kThinkTime) {
+      return Clock::now() < deadline;
+    }
+    return completed_playouts < options_.playouts;
+  };
+
+  while (has_budget()) {
+    GamePosition sim = position;
+    TreeNode* node = &root;
+
+    // 1. Selection.
+    {
+      PhaseTimer timer(timing, &SearchTiming::selection_ms);
+      while (!node->children.empty()) {
+        node = node->SelectChild(options_.c_uct);
+        sim.PlayMove(node->action);
+      }
+    }
+
+    // 2. Lazy expansion: expand a non-terminal leaf once it has been visited.
+    if (!sim.is_terminal() && node->visits > 0) {
+      PhaseTimer timer(timing, &SearchTiming::expansion_ms);
+      const int added = node->Expand(sim);
+      nodes_allocated += added;
+      if (added > 0) {
+        node = &node->children.front();
+        sim.PlayMove(node->action);
+      }
+    }
+
+    // 3. Rollout.
+    int outcome_for_to_move = 0;
+    {
+      PhaseTimer timer(timing, &SearchTiming::rollout_ms);
+      outcome_for_to_move = RunRandomRollout(sim, rng);
+    }
+
+    // 4. Backup (flip perspective to the player who moved into `node`).
+    {
+      PhaseTimer timer(timing, &SearchTiming::backup_ms);
+      node->Backup(2 - outcome_for_to_move);
+    }
+
+    ++completed_playouts;
   }
 
-  auto next_root = std::make_unique<TreeNode>(std::move(*it));
-  next_root->parent = nullptr;
-  for (TreeNode& child : next_root->children) {
-    child.parent = next_root.get();
+  if (timing) {
+    timing->playouts = completed_playouts;
+    timing->nodes_allocated = nodes_allocated;
   }
-  root_ = std::move(next_root);
-}
 
-void MCTS::Reset() {
-  root_ = std::make_unique<TreeNode>(nullptr, kNoAction, 1.0f);
+  std::vector<MoveStats> stats;
+  stats.reserve(root.children.size());
+  for (const TreeNode& child : root.children) {
+    stats.push_back({child.action, child.visits, child.WinRate()});
+  }
+  return stats;
 }

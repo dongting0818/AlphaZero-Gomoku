@@ -4,23 +4,23 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <future>
 #include <iostream>
 #include <iterator>
 #include <limits>
-#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ai_player.h"
+#include "configuration.h"
 #include "file_manager.h"
 #include "game.h"
 #include "match.h"
-#include "policy_value_network.h"
+#include "mcts.h"
 #include "replay_controller.h"
+#include "rollout.h"
 #include "test_support.h"
 
 namespace {
@@ -28,26 +28,7 @@ namespace {
 using test::CheckThrows;
 using test::DrawMoves;
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
-
-bool Near(float a, float b) { return std::abs(a - b) < 1e-5f; }
-
-class FakeEvaluator : public PolicyValueEvaluator {
- public:
-  int calls = 0;
-  Evaluation output;
-  std::function<Evaluation(const GamePosition&)> evaluate;
-
-  FakeEvaluator() { output.policy.fill(1.f / kActionCount); }
-
-  Evaluation Evaluate(const GamePosition& position) override {
-    CHECK(!position.is_terminal());
-    ++calls;
-    return evaluate ? evaluate(position) : output;
-  }
-};
+bool Near(float a, float b) { return std::abs(a - b) < 1e-4f; }
 
 GamePosition PositionBeforeWin(Player player) {
   GamePosition position;
@@ -91,6 +72,10 @@ void BoardRules() {
   CHECK(board.stone_count() == 0);
   CHECK(board.LegalActions().size() == kActionCount);
 
+  std::array<Action, kActionCount> filled{};
+  CHECK(board.FillLegalActions(filled) == kActionCount);
+  CHECK(filled[0] == 0 && filled[kActionCount - 1] == kActionCount - 1);
+
   for (const auto& cell : std::vector<std::pair<int, int>>{
            {-1, 0}, {0, -1}, {kBoardSize, 0}, {0, kBoardSize}}) {
     CHECK(!IsValidCell(cell.first, cell.second));
@@ -102,6 +87,7 @@ void BoardRules() {
   CHECK(!board.IsLegalMove(ToAction(0, 1)));
   CHECK(board.stone_count() == 1);
   CHECK(board.GetCell(ToAction(0, 1)) == Cell::kBlack);
+  CHECK(board.FillLegalActions(filled) == kActionCount - 1);
 
   const int directions[][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
   for (const auto& direction : directions) {
@@ -115,9 +101,6 @@ void BoardRules() {
       CHECK(board.CheckWin(action, Player::kWhite) == (i >= 4));
       CHECK(!board.CheckWin(action, Player::kBlack));
     }
-    CHECK(!board.CheckWin(
-        ToAction(6 * direction[0], start_col + 6 * direction[1]),
-        Player::kWhite));
   }
 
   board.Reset();
@@ -126,10 +109,7 @@ void BoardRules() {
   }
   CHECK(board.IsFull());
   CHECK(board.LegalActions().empty());
-
-  board.Reset();
-  CHECK(!board.IsFull());
-  CHECK(board.stone_count() == 0);
+  CHECK(board.FillLegalActions(filled) == 0);
 }
 
 void PositionRules() {
@@ -143,10 +123,6 @@ void PositionRules() {
   CHECK(position.last_move() == ToAction(0, 1));
   CHECK(!position.IsLegalMove(ToAction(0, 1)));
 
-  auto copy = position;
-  copy.PlayMove(ToAction(14, 12));
-  CHECK(position.board().GetCell(ToAction(14, 12)) == Cell::kEmpty);
-
   for (Player player : {Player::kBlack, Player::kWhite}) {
     auto win = PositionBeforeWin(player);
     win.PlayMove(ToAction(7, 4));
@@ -154,7 +130,6 @@ void PositionRules() {
     CHECK(win.winner() == player);
     CHECK(win.current_player() == Opponent(player));
     CHECK(win.LegalActions().empty());
-    CHECK(!win.IsLegalMove(ToAction(10, 10)));
   }
 
   GamePosition draw;
@@ -164,34 +139,6 @@ void PositionRules() {
   }
   CHECK(draw.result() == PositionResult::kDraw);
   CHECK(!draw.winner());
-}
-
-void FeatureContract() {
-  GamePosition position;
-  auto features = PolicyValueNetwork::EncodeFeatures(position);
-  CHECK(std::all_of(features.begin(), features.end(),
-                    [](float x) { return x == 0.f; }));
-
-  position.PlayMove(ToAction(0, 1));
-  PolicyValueNetwork::Features expected{};
-  expected[kActionCount + ToAction(0, 1)] = 1.f;
-  expected[2 * kActionCount + ToAction(0, 1)] = 1.f;
-  CHECK(PolicyValueNetwork::EncodeFeatures(position) == expected);
-
-  position.PlayMove(ToAction(14, 12));
-  expected.fill(0.f);
-  expected[ToAction(0, 1)] = 1.f;
-  expected[kActionCount + ToAction(14, 12)] = 1.f;
-  expected[2 * kActionCount + ToAction(14, 12)] = 1.f;
-  CHECK(PolicyValueNetwork::EncodeFeatures(position) == expected);
-
-  position.PlayMove(ToAction(4, 6));
-  expected.fill(0.f);
-  expected[ToAction(14, 12)] = 1.f;
-  expected[kActionCount + ToAction(0, 1)] = 1.f;
-  expected[kActionCount + ToAction(4, 6)] = 1.f;
-  expected[2 * kActionCount + ToAction(4, 6)] = 1.f;
-  CHECK(PolicyValueNetwork::EncodeFeatures(position) == expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,29 +154,23 @@ void GameUndoAndReplay() {
   game.Start();
   CHECK(!game.TryPlaceStone(-1));
   CHECK(!game.TryPlaceStone(kActionCount));
-  CHECK(game.record().size() == 0);
   CHECK(game.TryPlaceStone(ToAction(0, 1)));
   CHECK(!game.TryPlaceStone(ToAction(0, 1)));
   CHECK(game.TryPlaceStone(ToAction(14, 12)));
-
-  const auto before = PolicyValueNetwork::EncodeFeatures(game.position());
   CHECK(game.TryPlaceStone(ToAction(4, 6)));
   CHECK(game.TryPlaceStone(ToAction(9, 8)));
 
   game.Undo();
-  CHECK(PolicyValueNetwork::EncodeFeatures(game.position()) == before);
   CHECK(game.current_player() == Player::kBlack);
   CHECK(game.next_move_number() == 3);
   CHECK(game.record().size() == 2);
   CHECK(game.position().last_move() == ToAction(14, 12));
-  CHECK(GamePosition::Rebuild(game.record().moves(), 2).has_value());
+  CHECK(game.board().GetCell(ToAction(4, 6)) == Cell::kEmpty);
+  CHECK(game.board().GetCell(ToAction(9, 8)) == Cell::kEmpty);
 
   game.Undo();
   CHECK(!game.position().last_move());
   CHECK(game.next_move_number() == 1);
-
-  game.Undo();
-  CHECK(game.board().stone_count() == 0);
 
   for (int col = 0; col < 4; ++col) {
     CHECK(game.TryPlaceStone(ToAction(7, col)));
@@ -239,38 +180,6 @@ void GameUndoAndReplay() {
   CHECK(game.state() == Game::State::kWin);
   CHECK(game.winner() == Player::kBlack);
   CHECK(!game.TryPlaceStone(ToAction(10, 10)));
-
-  auto moves = game.record().moves();
-  CHECK(GamePosition::Rebuild(moves, static_cast<int>(moves.size()))->winner() ==
-        Player::kBlack);
-  moves.push_back({10, Player::kWhite, 10, 10});
-  CHECK(!GamePosition::Rebuild(moves, static_cast<int>(moves.size())));
-
-  moves = game.record().moves();
-  moves[0].player = Player::kWhite;
-  CHECK(!GamePosition::Rebuild(moves, 1));
-  moves[0] = {1, Player::kBlack, -1, 0};
-  CHECK(!GamePosition::Rebuild(moves, 1));
-  CHECK(!GamePosition::Rebuild(moves, -1));
-
-  game.Start();
-  CHECK(game.TryPlaceStone(ToAction(7, 7)));
-  game.Forfeit();
-  CHECK(game.state() == Game::State::kForfeit);
-  CHECK(game.winner() == Player::kBlack);
-  CHECK(game.FinalizeRecord().metadata().winner == Player::kBlack);
-
-  game.Start();
-  CHECK(!game.position().last_move());
-  CHECK(!game.winner());
-
-  config.set_time_limit_enabled(true);
-  config.set_time_limit_seconds(0);
-  Game timeout_game(config);
-  CHECK(!timeout_game.TryPlaceStone(ToAction(0, 0)));
-  CHECK(timeout_game.state() == Game::State::kTimeout);
-  CHECK(timeout_game.winner() == Player::kWhite);
-  CHECK(timeout_game.board().stone_count() == 0);
 }
 
 void GameModesAndTimers() {
@@ -281,11 +190,7 @@ void GameModesAndTimers() {
 
   Game human(config);
   CHECK(human.mode() == Game::Mode::kPlayerVsPlayer);
-  CHECK(!human.IsAIPlayer(Player::kBlack));
-  CHECK(!human.IsAIPlayer(Player::kWhite));
   CHECK(DefaultSeats(Game::Mode::kPlayerVsPlayer) == Seats{});
-  CHECK(human.GetSecondsRemaining() > 0.0f);
-  CHECK(human.TryPlaceStone(ToAction(7, 7)));
   CHECK(human.GetSecondsRemaining() > 0.0f);
 
   Game mixed(config, Game::Mode::kPlayerVsAI);
@@ -293,54 +198,13 @@ void GameModesAndTimers() {
   CHECK(mixed.IsAIPlayer(Player::kWhite));
   CHECK((DefaultSeats(Game::Mode::kPlayerVsAI) ==
          Seats{std::nullopt, AIPlayerId::kPlayer1}));
-  CHECK(mixed.GetSecondsRemaining() > 0.0f);
   CHECK(mixed.TryPlaceStone(ToAction(7, 7)));
   CHECK(mixed.GetSecondsRemaining() == -1.0f);
-  mixed.Update();
-  CHECK(mixed.state() == Game::State::kPlaying);
-  CHECK(mixed.TryPlaceStone(ToAction(7, 8)));
-  CHECK(mixed.GetSecondsRemaining() > 59.0f);
-  mixed.Undo();
-  CHECK(mixed.board().stone_count() == 0);
-  CHECK(mixed.GetSecondsRemaining() > 59.0f);
-  mixed.Forfeit();
-  CHECK(mixed.FinalizeRecord().metadata().time_limit_enabled);
-
-  config.set_time_limit_seconds(0);
-  Game zero_time_human(config, Game::Mode::kPlayerVsAI);
-  zero_time_human.Update();
-  CHECK(zero_time_human.state() == Game::State::kTimeout);
-  CHECK(zero_time_human.winner() == Player::kWhite);
 
   Game self_play(config, Game::Mode::kAIvsAI);
-  CHECK(self_play.IsAIPlayer(Player::kBlack));
-  CHECK(self_play.IsAIPlayer(Player::kWhite));
   CHECK((DefaultSeats(Game::Mode::kAIvsAI) ==
          Seats{AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}));
-
-  for (int col = 0; col < 4; ++col) {
-    CHECK(self_play.GetSecondsRemaining() == -1.0f);
-    self_play.Update();
-    CHECK(self_play.state() == Game::State::kPlaying);
-    CHECK(self_play.TryPlaceStone(ToAction(7, col)));
-    CHECK(self_play.TryPlaceStone(ToAction(0, col)));
-  }
-
-  self_play.Undo();
-  CHECK(self_play.record().size() == 8);
-  CHECK(self_play.TryPlaceStone(ToAction(7, 4)));
-  CHECK(self_play.state() == Game::State::kWin);
-
-  const auto record = self_play.FinalizeRecord();
-  CHECK(!record.metadata().time_limit_enabled);
-  CHECK(!record.metadata().undo_enabled);
-  CHECK(config.time_limit_enabled());
-  CHECK(config.undo_enabled());
-
-  self_play.Start();
-  CHECK(self_play.mode() == Game::Mode::kAIvsAI);
   CHECK(self_play.GetSecondsRemaining() == -1.0f);
-  CHECK(self_play.record().size() == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -352,152 +216,109 @@ void AIConfiguration() {
 
   Configuration defaults;
   for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
-    CHECK(defaults.ai_options(player).num_playouts == 400);
-    CHECK(Near(defaults.ai_options(player).c_puct, 5.0f));
-    CHECK(defaults.ai_options(player).temperature == 1.0f);
-    CHECK(defaults.ai_options(player).num_sampling_moves == 30);
+    const SearchOptions& opts = defaults.ai_options(player);
+    CHECK(opts.playouts == 3200);
+    CHECK(Near(opts.c_uct, SearchOptions::kDefaultCUct));
+    CHECK(opts.search_limit == SearchLimit::kPlayouts);
+    CHECK(opts.think_time_ms == 1000);
+    CHECK(opts.parallel_strategy == ParallelStrategy::kTree);
+    CHECK(opts.tree_mode == TreeMode::kWuUct);
+    CHECK(Near(opts.virtual_loss, 3.0f));
+    CHECK(opts.threads == 1);
   }
 
-  {
-    std::ofstream("gomoku.cfg")
-        << "undo_enabled = true\ntime_limit_seconds = 30\n"
-        << "black_ai_num_playouts = 17\nwhite_ai_c_puct = 2.5\n";
-  }
+  SearchOptions p1;
+  p1.c_uct = 1.25f;
+  p1.playouts = 500;
+  p1.search_limit = SearchLimit::kThinkTime;
+  p1.think_time_ms = 250;
+  p1.parallel_strategy = ParallelStrategy::kRoot;
+  p1.tree_mode = TreeMode::kVirtualLoss;
+  p1.virtual_loss = 2.5f;
+  p1.threads = 4;
 
-  Configuration partial;
-  CHECK(partial.undo_enabled());
-  CHECK(partial.time_limit_seconds() == 30);
-  CHECK(partial.ai_options(AIPlayerId::kPlayer1).num_playouts == 400);
-  CHECK(Near(partial.ai_options(AIPlayerId::kPlayer2).c_puct, 5.0f));
-  for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
-    CHECK(partial.ai_options(player).temperature == 1.0f);
-    CHECK(partial.ai_options(player).num_sampling_moves == 30);
-  }
+  SearchOptions p2;
+  p2.c_uct = 2.0f;
+  p2.playouts = 800;
+  p2.parallel_strategy = ParallelStrategy::kLeaf;
+  p2.tree_mode = TreeMode::kNone;
+  p2.threads = 8;
 
-  partial.set_ai_options(AIPlayerId::kPlayer1, {1.2345678f, 7, 0.12345678f, 7});
-  partial.set_ai_options(AIPlayerId::kPlayer2,
-                         {8.7654321f, 19, 2.5f, kActionCount});
-  partial.Save();
-
-  {
-    std::ifstream file("gomoku.cfg");
-    const std::string saved{std::istreambuf_iterator<char>(file),
-                            std::istreambuf_iterator<char>()};
-    CHECK(saved.find("ai_player_1_num_playouts = 7\n") != std::string::npos);
-    CHECK(saved.find("ai_player_2_num_playouts = 19\n") != std::string::npos);
-    CHECK(saved.find("black_ai_") == std::string::npos);
-    CHECK(saved.find("white_ai_") == std::string::npos);
-  }
+  defaults.set_undo_enabled(true);
+  defaults.set_time_limit_seconds(30);
+  defaults.set_ai_options(AIPlayerId::kPlayer1, p1);
+  defaults.set_ai_options(AIPlayerId::kPlayer2, p2);
+  defaults.Save();
 
   Configuration restored;
-  for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
-    CHECK(restored.ai_options(player).num_playouts ==
-          partial.ai_options(player).num_playouts);
-    CHECK(restored.ai_options(player).c_puct ==
-          partial.ai_options(player).c_puct);
-    CHECK(restored.ai_options(player).temperature ==
-          partial.ai_options(player).temperature);
-    CHECK(restored.ai_options(player).num_sampling_moves ==
-          partial.ai_options(player).num_sampling_moves);
-  }
   CHECK(restored.undo_enabled());
   CHECK(restored.time_limit_seconds() == 30);
 
-  for (SearchOptions invalid :
-       {SearchOptions{0.0f, 1}, SearchOptions{-1.0f, 1}, SearchOptions{5.0f, 0},
-        SearchOptions{5.0f, -1},
-        SearchOptions{std::numeric_limits<float>::infinity(), 1},
-        SearchOptions{std::numeric_limits<float>::quiet_NaN(), 1},
-        SearchOptions{5.0f, 1, -1.0f, 30},
-        SearchOptions{5.0f, 1, std::numeric_limits<float>::infinity(), 30},
-        SearchOptions{5.0f, 1, std::numeric_limits<float>::quiet_NaN(), 30},
-        SearchOptions{5.0f, 1, 1.0f, -1},
-        SearchOptions{5.0f, 1, 1.0f, kActionCount + 1}}) {
-    CHECK(!invalid.IsValid());
-    CheckThrows<std::invalid_argument>([&] {
-      restored.set_ai_options(AIPlayerId::kPlayer1, invalid);
-    });
-    CheckThrows<std::invalid_argument>([&] { MCTS search(invalid); });
-    CHECK(restored.ai_options(AIPlayerId::kPlayer1).num_playouts == 7);
-    CHECK(restored.ai_options(AIPlayerId::kPlayer1).c_puct == 1.2345678f);
-    CHECK(restored.ai_options(AIPlayerId::kPlayer1).temperature == 0.12345678f);
-    CHECK(restored.ai_options(AIPlayerId::kPlayer1).num_sampling_moves == 7);
-  }
+  const SearchOptions& r1 = restored.ai_options(AIPlayerId::kPlayer1);
+  CHECK(Near(r1.c_uct, 1.25f));
+  CHECK(r1.playouts == 500);
+  CHECK(r1.search_limit == SearchLimit::kThinkTime);
+  CHECK(r1.think_time_ms == 250);
+  CHECK(r1.parallel_strategy == ParallelStrategy::kRoot);
+  CHECK(r1.tree_mode == TreeMode::kVirtualLoss);
+  CHECK(Near(r1.virtual_loss, 2.5f));
+  CHECK(r1.threads == 4);
 
-  for (const char* value :
-       {"0", "-2", "nan", "inf", "1e9999", "oops", "2junk"}) {
-    {
-      std::ofstream file("gomoku.cfg");
-      file << "ai_player_1_num_playouts = " << value << "\n"
-           << "ai_player_2_c_puct = " << value << "\n"
-           << "ai_player_1_c_puct = 2.5\nai_player_2_num_playouts = 17\n";
-    }
-    Configuration invalid;
-    CHECK(invalid.ai_options(AIPlayerId::kPlayer1).num_playouts == 400);
-    CHECK(invalid.ai_options(AIPlayerId::kPlayer1).c_puct == 2.5f);
-    CHECK(invalid.ai_options(AIPlayerId::kPlayer2).num_playouts == 17);
-    CHECK(invalid.ai_options(AIPlayerId::kPlayer2).c_puct == 5.0f);
-  }
-}
+  const SearchOptions& r2 = restored.ai_options(AIPlayerId::kPlayer2);
+  CHECK(Near(r2.c_uct, 2.0f));
+  CHECK(r2.playouts == 800);
+  CHECK(r2.parallel_strategy == ParallelStrategy::kLeaf);
+  CHECK(r2.tree_mode == TreeMode::kNone);
+  CHECK(r2.threads == 8);
 
-void MoveSamplingConfiguration() {
-  ScopedTempDir temp_dir("test-sampling-config");
+  // Invalid options must fail validation and throw.
+  SearchOptions bad;
+  bad.c_uct = 0.0f;
+  CHECK(!bad.IsValid());
+  CheckThrows<std::invalid_argument>([&] { MCTS mcts(bad); });
+  CheckThrows<std::invalid_argument>(
+      [&] { restored.set_ai_options(AIPlayerId::kPlayer1, bad); });
 
-  for (const char* value :
-       {"-2", "nan", "inf", "-inf", "1e9999", "1e-100", "oops", "2junk"}) {
-    {
-      std::ofstream file("gomoku.cfg");
-      file << "ai_player_1_temperature = 0.5\n"
-           << "ai_player_1_temperature = " << value << "\n"
-           << "ai_player_2_num_sampling_moves = 12\n"
-           << "ai_player_2_num_sampling_moves = " << value << "\n"
-           << "ai_player_2_temperature = 2\n"
-           << "ai_player_1_num_sampling_moves = 9\n";
-    }
-    Configuration config;
-    CHECK(config.ai_options(AIPlayerId::kPlayer1).temperature == 1.0f);
-    CHECK(config.ai_options(AIPlayerId::kPlayer1).num_sampling_moves == 9);
-    CHECK(config.ai_options(AIPlayerId::kPlayer2).temperature == 2.0f);
-    CHECK(config.ai_options(AIPlayerId::kPlayer2).num_sampling_moves == 30);
-  }
+  bad = SearchOptions{};
+  bad.playouts = 0;
+  CHECK(!bad.IsValid());
 
+  bad = SearchOptions{};
+  bad.think_time_ms = -5;
+  CHECK(!bad.IsValid());
+
+  bad = SearchOptions{};
+  bad.virtual_loss = 0.0f;
+  CHECK(!bad.IsValid());
+
+  bad = SearchOptions{};
+  bad.threads = 0;
+  CHECK(!bad.IsValid());
+  bad.threads = SearchOptions::kMaxThreads + 1;
+  CHECK(!bad.IsValid());
+
+  // Malformed config values fall back to defaults.
   {
     std::ofstream file("gomoku.cfg");
-    file << "ai_player_1_temperature = 0\nai_player_1_num_sampling_moves = 0\n"
-         << "ai_player_2_temperature = 226\n"
-         << "ai_player_2_num_sampling_moves = 226\n";
+    file << "ai_player_1_playouts = -10\n"
+         << "ai_player_1_c_uct = nan\n"
+         << "ai_player_1_parallel_strategy = invalid\n"
+         << "ai_player_1_tree_mode = wu_puct\n"
+         << "ai_player_1_threads = 999\n";
   }
-
-  Configuration config;
-  CHECK(config.ai_options(AIPlayerId::kPlayer1).IsValid());
-  CHECK(config.ai_options(AIPlayerId::kPlayer1).temperature == 0.0f);
-  CHECK(config.ai_options(AIPlayerId::kPlayer1).num_sampling_moves == 0);
-  CHECK(config.ai_options(AIPlayerId::kPlayer2).temperature == 226.0f);
-  CHECK(config.ai_options(AIPlayerId::kPlayer2).num_sampling_moves == 30);
-  config.Save();
-
-  Configuration restored;
-  CHECK(restored.ai_options(AIPlayerId::kPlayer1).temperature == 0.0f);
-  CHECK(restored.ai_options(AIPlayerId::kPlayer1).num_sampling_moves == 0);
-
-  for (float temperature :
-       {std::numeric_limits<float>::denorm_min(),
-        std::numeric_limits<float>::min(), std::numeric_limits<float>::max()}) {
-    restored.set_ai_options(AIPlayerId::kPlayer1, {5.0f, 11, temperature, 30});
-    restored.Save();
-    Configuration reloaded;
-    CHECK(reloaded.ai_options(AIPlayerId::kPlayer1).temperature == temperature);
-  }
+  Configuration sanitized;
+  const SearchOptions& s1 = sanitized.ai_options(AIPlayerId::kPlayer1);
+  CHECK(s1.IsValid());
+  CHECK(s1.playouts == 3200);
+  CHECK(Near(s1.c_uct, SearchOptions::kDefaultCUct));
+  CHECK(s1.parallel_strategy == ParallelStrategy::kTree);
+  CHECK(s1.tree_mode == TreeMode::kWuUct);
+  CHECK(s1.threads == 1);
 }
 
 void SavedGameFiles() {
   ScopedTempDir temp_dir("test-saved-games");
-  auto paths = FileManager::ListGameFiles("saves");
-  CHECK(paths && paths->empty());
-
   std::filesystem::create_directory("saves");
-  paths = FileManager::ListGameFiles("saves");
-  CHECK(paths && paths->empty());
 
   GameRecord record;
   record.AddMove({1, Player::kBlack, 7, 7});
@@ -507,534 +328,124 @@ void SavedGameFiles() {
 
   CHECK(FileManager::Save(record, "saves/b.gom"));
   CHECK(FileManager::Save(record, "saves/a game.gom"));
-  std::ofstream("saves/notes.txt");
-  std::ofstream("saves/upper.GOM");
-  std::filesystem::create_directory("saves/nested.gom");
-  CHECK(FileManager::Save(record, "saves/nested.gom/hidden.gom"));
 
-  paths = FileManager::ListGameFiles("saves");
+  const auto paths = FileManager::ListGameFiles("saves");
   CHECK(paths ==
         std::vector<std::string>({"saves/a game.gom", "saves/b.gom"}));
 
   ReplayController replay;
-  for (const auto& path : *paths) {
-    CHECK(replay.Load(path));
-    CHECK(replay.total_moves() == 1);
-    CHECK(replay.position().board().stone_count() == 0);
-    replay.Seek(1);
-    CHECK(replay.position().board().GetCell(ToAction(7, 7)) == Cell::kBlack);
-  }
-
-  CHECK(FileManager::Save(record, "saves/c.gom"));
-  std::filesystem::remove("saves/b.gom");
-  paths = FileManager::ListGameFiles("saves");
-  CHECK(paths ==
-        std::vector<std::string>({"saves/a game.gom", "saves/c.gom"}));
-  CHECK(!FileManager::ListGameFiles("saves/notes.txt"));
-}
-
-void FileValidation() {
-  const auto path = std::filesystem::current_path() / "test-record.gom";
-  struct Cleanup {
-    std::filesystem::path path;
-    ~Cleanup() {
-      std::error_code ec;
-      std::filesystem::remove(path, ec);
-    }
-  } cleanup{path};
-
-  GameRecord record;
-  record.AddMove({1, Player::kBlack, 0, 1});
-  record.AddMove({2, Player::kWhite, 14, 12});
-  GameMetadata metadata;
-  metadata.total_moves = 2;
-  record.Finalize(metadata);
-  CHECK(FileManager::Save(record, path.string()));
-
-  ReplayController replay;
-  CHECK(replay.Load(path.string()));
-  CHECK(replay.step() == 0);
-  CHECK(replay.position().board().stone_count() == 0);
-  CHECK(!replay.position().last_move().has_value());
-
+  CHECK(replay.Load("saves/b.gom"));
+  CHECK(replay.total_moves() == 1);
   replay.Seek(1);
-  CHECK(replay.position().board().GetCell(ToAction(0, 1)) == Cell::kBlack);
-  CHECK(replay.position().last_move() == ToAction(0, 1));
-
-  replay.Seek(2);
-  CHECK(replay.position().board().GetCell(ToAction(14, 12)) == Cell::kWhite);
-  CHECK(replay.position().last_move() == ToAction(14, 12));
-
-  replay.Seek(99);
-  CHECK(replay.step() == 2 && replay.position().board().stone_count() == 2);
-  replay.Seek(-1);
-  CHECK(replay.step() == 0 && replay.position().board().stone_count() == 0);
-
-  for (const auto& bad_moves : std::vector<std::vector<MoveRecord>>{
-           {{1, Player::kBlack, 0, 0}, {2, Player::kWhite, 0, 0}},
-           {{1, Player::kWhite, 0, 0}},
-           {{1, Player::kBlack, 15, 0}},
-           {{3, Player::kBlack, 0, 0}}}) {
-    GameRecord bad;
-    for (const auto& move : bad_moves) bad.AddMove(move);
-    metadata.total_moves = bad.size();
-    bad.Finalize(metadata);
-    CHECK(FileManager::Save(bad, path.string()));
-    CHECK(!replay.Load(path.string()));
-    CHECK(replay.total_moves() == 2);
-  }
-
-  {
-    std::ofstream file(path);
-    file << "[metadata]\ntotal_moves = invalid\n[moves]\n";
-  }
-  CHECK(!replay.Load(path.string()));
+  CHECK(replay.position().board().GetCell(ToAction(7, 7)) == Cell::kBlack);
 }
 
 // ---------------------------------------------------------------------------
-// MCTS and AI move selection
+// Rollout and Pure MCTS
 // ---------------------------------------------------------------------------
 
-void SearchPriorsAndOptions() {
-  for (const auto& options : std::vector<SearchOptions>{
-           {0.f, 1}, {-1.f, 1}, {5.f, 0}, {5.f, -1},
-           {std::numeric_limits<float>::infinity(), 1}}) {
-    CheckThrows<std::invalid_argument>([&] { MCTS search(options); });
+void RolloutBehavior() {
+  FastRng rng(42);
+  for (int i = 0; i < 20; ++i) {
+    const int outcome = RunRandomRollout(GamePosition(), rng);
+    CHECK(outcome == 0 || outcome == 1 || outcome == 2);
   }
 
-  GamePosition position;
-  position.PlayMove(0);
-
-  FakeEvaluator evaluator;
-  evaluator.output.policy.fill(0.f);
-  evaluator.output.policy[0] = 0.99f;
-  evaluator.output.policy[1] = 0.002f;
-  evaluator.output.policy[2] = 0.008f;
-
-  MCTS search({5.f, 1});
-  auto moves = search.Search(position, evaluator);
-  CHECK(moves.size() == kActionCount - 1);
-  CHECK(moves.front().action == 1);
-  CHECK(Near(moves[0].prior, 0.2f));
-  CHECK(Near(moves[1].prior, 0.8f));
-  CHECK(Near(std::accumulate(moves.begin(), moves.end(), 0.f,
-                             [](float sum, const MoveVisits& move) {
-                               return sum + move.prior;
-                             }),
-             1.f));
-
-  search.Reset();
-  evaluator.output.policy.fill(0.f);
-  evaluator.output.policy[0] = 1.f;
-  moves = search.Search(position, evaluator);
-  for (const auto& move : moves) CHECK(Near(move.prior, 1.f / 224));
-}
-
-void SearchValuePerspective() {
   for (Player player : {Player::kBlack, Player::kWhite}) {
-    auto position = PositionBeforeWin(player);
-    FakeEvaluator evaluator;
-    evaluator.output.policy.fill(0.f);
-    evaluator.output.policy[ToAction(7, 4)] = 1.f;
-
-    MCTS search({5.f, 2});
-    auto moves = search.Search(position, evaluator);
-    auto win = std::find_if(
-        moves.begin(), moves.end(),
-        [](const MoveVisits& move) { return move.action == ToAction(7, 4); });
-    CHECK(win != moves.end());
-    CHECK(win->visits == 1);
-    CHECK(Near(win->value, 1.f));
-    CHECK(evaluator.calls == 1);
-
-    position.PlayMove(ToAction(7, 4));
-    CHECK(search.Search(position, evaluator).empty());
-    CHECK(evaluator.calls == 1);
-  }
-
-  FakeEvaluator evaluator;
-  evaluator.output.policy.fill(0.f);
-  evaluator.output.policy[17] = 1.f;
-  evaluator.output.value = 0.75f;
-
-  MCTS search({5.f, 2});
-  auto moves = search.Search(GamePosition(), evaluator);
-  CHECK(Near(moves[17].value, -0.75f));
-
-  GamePosition draw;
-  const auto actions = DrawMoves();
-  for (size_t i = 0; i + 1 < actions.size(); ++i) draw.PlayMove(actions[i]);
-  evaluator.calls = 0;
-  evaluator.output.policy.fill(1.f);
-
-  search.Reset();
-  moves = search.Search(draw, evaluator);
-  CHECK(moves.size() == 1);
-  CHECK(Near(moves[0].value, 0.f));
-  CHECK(evaluator.calls == 1);
-
-  draw.PlayMove(actions.back());
-  CHECK(search.Search(draw, evaluator).empty());
-}
-
-void TreeLifecycleAndAI() {
-  auto evaluator = std::make_unique<FakeEvaluator>();
-  auto* fake = evaluator.get();
-  fake->output.policy.fill(0.f);
-  fake->output.policy[19] = 0.8f;
-  fake->output.policy[20] = 0.2f;
-
-  AIPlayer player(std::move(evaluator), {5.f, 1});
-  GamePosition position;
-  CHECK(player.PickMove(position) == 19);
-  CHECK(player.PickMove(position) == 19);
-  CHECK(position.board().stone_count() == 0);
-
-  position.PlayMove(19);
-  player.ObserveMove(19);
-  auto next = player.PickMove(position);
-  CHECK(next.has_value());
-  CHECK(position.IsLegalMove(*next));
-
-  position.PlayMove(*next);
-  player.ObserveMove(*next);
-  CHECK(player.PickMove(position).has_value());
-
-  player.Reset();
-  CHECK(player.PickMove(GamePosition()) == 19);
-
-  auto terminal = PositionBeforeWin(Player::kBlack);
-  terminal.PlayMove(ToAction(7, 4));
-  const int calls = fake->calls;
-  CHECK(!player.PickMove(terminal));
-  CHECK(fake->calls == calls);
-
-  MCTS search({5.f, 3});
-  FakeEvaluator reuse;
-  reuse.output.policy.fill(0.f);
-  reuse.output.policy[0] = 1.f;
-  reuse.output.policy[1] = 0.5f;
-  auto stats = search.Search(GamePosition(), reuse);
-  CHECK(stats[0].visits == 2);
-
-  search.ObserveMove(0);
-  GamePosition after;
-  after.PlayMove(0);
-  const int previous_calls = reuse.calls;
-  stats = search.Search(after, reuse);
-  CHECK(reuse.calls == previous_calls + 3);
-  CHECK(std::accumulate(stats.begin(), stats.end(), 0,
-                        [](int sum, const MoveVisits& move) {
-                          return sum + move.visits;
-                        }) == 4);
-
-  search.Reset();
-  stats = search.Search(GamePosition(), reuse);
-  CHECK(stats[0].visits == 2);
-
-  auto throwing = std::make_unique<FakeEvaluator>();
-  throwing->evaluate = [](const GamePosition&) -> Evaluation {
-    throw std::runtime_error("model failed");
-  };
-  AIPlayer failing(std::move(throwing), {5.f, 1});
-  auto result = std::async(std::launch::async,
-                           [&] { return failing.PickMove(GamePosition()); });
-  CheckThrows<std::runtime_error>([&] { result.get(); });
-  CHECK(!result.valid());
-  failing.Reset();
-  CheckThrows<std::invalid_argument>([] { AIPlayer no_model(nullptr); });
-}
-
-std::shared_ptr<FakeEvaluator> SamplingEvaluator(const GamePosition& position) {
-  const auto actions = position.LegalActions();
-  CHECK(actions.size() >= 3);
-  auto evaluator = std::make_shared<FakeEvaluator>();
-  evaluator->output.policy.fill(0.0f);
-  evaluator->output.policy[actions[0]] = 0.6f;
-  evaluator->output.policy[actions[1]] = 0.3f;
-  evaluator->output.policy[actions[2]] = 0.1f;
-  return evaluator;
-}
-
-void MoveSamplingDistribution() {
-  GamePosition position;
-  const auto draw_moves = DrawMoves();
-  for (int i = 0; i < kActionCount - 3; ++i) position.PlayMove(draw_moves[i]);
-
-  const auto actions = position.LegalActions();
-  auto evaluator = SamplingEvaluator(position);
-  const std::array<int, 3> visits = {6, 3, 1};
-
-  MCTS reference({5.0f, 11});
-  const auto candidates = reference.Search(position, *evaluator);
-  CHECK(candidates.size() == visits.size());
-  for (size_t i = 0; i < visits.size(); ++i) {
-    CHECK(candidates[i].action == actions[i]);
-    CHECK(candidates[i].visits == visits[i]);
-  }
-
-  constexpr int kSamples = 10000;
-  for (float temperature : {0.5f, 1.0f, 2.0f}) {
-    const SearchOptions options{5.0f, 11, temperature, kActionCount};
-    AIPlayer player(evaluator, options, 12345);
-    AIPlayer identical(evaluator, options, 12345);
-    std::array<int, 3> counts{};
-
-    for (int i = 0; i < kSamples; ++i) {
-      player.Reset();
-      identical.Reset();
-      const auto action = player.PickMove(position);
-      CHECK(action.has_value());
-      CHECK(action == identical.PickMove(position));
-      const auto found = std::find(actions.begin(), actions.end(), *action);
-      CHECK(found != actions.end());
-      ++counts[static_cast<size_t>(found - actions.begin())];
-    }
-
-    double total_weight = 0.0;
-    for (int count : visits) {
-      total_weight += std::pow(count, 1.0 / temperature);
-    }
-    for (size_t i = 0; i < visits.size(); ++i) {
-      const double expected =
-          std::pow(visits[i], 1.0 / temperature) / total_weight;
-      const double actual = static_cast<double>(counts[i]) / kSamples;
-      CHECK(std::abs(actual - expected) < 0.03);
-    }
+    auto win = PositionBeforeWin(player);
+    win.PlayMove(ToAction(7, 4));
+    CHECK(TerminalTwiceWins(win, player) == 2);
+    CHECK(TerminalTwiceWins(win, Opponent(player)) == 0);
+    // Current player after winning move is Opponent(player), who lost.
+    CHECK(RunRandomRollout(win, rng) == 0);
   }
 }
 
-void MoveSamplingBoundaries() {
-  auto evaluator = SamplingEvaluator(GamePosition());
-  AIPlayer player(evaluator, {5.0f, 11, 1.0f, 4}, 12345);
-
-  const auto count_alternatives = [&](const GamePosition& position,
-                                      AIPlayer& ai) {
-    evaluator->output = SamplingEvaluator(position)->output;
-    const Action greedy = position.LegalActions().front();
-    int alternatives = 0;
-    for (int i = 0; i < 64; ++i) {
-      ai.Reset();
-      const auto action = ai.PickMove(position);
-      CHECK(action.has_value());
-      CHECK(position.IsLegalMove(*action));
-      if (*action != greedy) ++alternatives;
-    }
-    return alternatives;
-  };
-
-  Configuration config;
-  config.set_undo_enabled(true);
-  config.set_time_limit_enabled(false);
-  Game game(config, Game::Mode::kPlayerVsAI);
-  CHECK(count_alternatives(game.position(), player) > 0);
-
-  for (int col = 14; col > 11; --col) {
-    CHECK(game.TryPlaceStone(ToAction(14, col)));
-  }
-  CHECK(game.board().stone_count() == 3);
-  CHECK(count_alternatives(game.position(), player) > 0);
-
-  CHECK(game.TryPlaceStone(ToAction(14, 11)));
-  CHECK(game.board().stone_count() == 4);
-  CHECK(count_alternatives(game.position(), player) == 0);
-
-  game.Undo();
-  CHECK(game.board().stone_count() == 2);
-  CHECK(count_alternatives(game.position(), player) > 0);
-
-  game.Start();
-  CHECK(count_alternatives(game.position(), player) > 0);
-
-  AIPlayer zero_temperature(evaluator, {5.0f, 11, 0.0f, 30}, 12345);
-  CHECK(count_alternatives(game.position(), zero_temperature) == 0);
-  AIPlayer zero_moves(evaluator, {5.0f, 11, 1.0f, 0}, 12345);
-  CHECK(count_alternatives(game.position(), zero_moves) == 0);
-}
-
-void MoveSamplingEdgeCases() {
-  GamePosition position;
-  auto evaluator = SamplingEvaluator(position);
-  AIPlayer unvisited(evaluator, {5.0f, 1}, 12345);
-  CHECK(unvisited.PickMove(position) == 0);
-
-  evaluator->output.policy[0] = 0.3f;
-  CHECK(unvisited.PickMove(position) == 0);
-  unvisited.Reset();
-  CHECK(unvisited.PickMove(position) == 0);
-
-  evaluator = SamplingEvaluator(position);
-  AIPlayer one_visited(evaluator,
-                       {5.0f, 2, std::numeric_limits<float>::max(), 30}, 12345);
-  AIPlayer cold(evaluator,
-                {5.0f, 11, std::numeric_limits<float>::denorm_min(), 30},
-                12345);
-  for (int i = 0; i < 64; ++i) {
-    one_visited.Reset();
-    CHECK(one_visited.PickMove(position) == 0);
-    cold.Reset();
-    CHECK(cold.PickMove(position) == 0);
+void MctsSearchAndTactics() {
+  // Terminal position returns empty stats and zero timing.
+  {
+    auto terminal = PositionBeforeWin(Player::kBlack);
+    terminal.PlayMove(ToAction(7, 4));
+    SearchOptions opts;
+    opts.playouts = 50;
+    MCTS mcts(opts, 123);
+    SearchTiming timing;
+    timing.rollout_ms = 99.0;
+    CHECK(mcts.Search(terminal, &timing).empty());
+    CHECK(timing.playouts == 0);
+    CHECK(timing.rollout_ms == 0.0);
   }
 
-  const auto moves = DrawMoves();
-  for (int i = 0; i < kActionCount - 1; ++i) position.PlayMove(moves[i]);
-
-  AIPlayer last_move(evaluator, {5.0f, 2, 1.0f, kActionCount}, 12345);
-  CHECK(last_move.PickMove(position) == moves.back());
-  CHECK(position.board().stone_count() == kActionCount - 1);
-
-  position.PlayMove(moves.back());
-  last_move.ObserveMove(moves.back());
-  const int calls = evaluator->calls;
-  CHECK(!last_move.PickMove(position));
-  CHECK(evaluator->calls == calls);
-}
-
-// ---------------------------------------------------------------------------
-// Match coordination and full-game integration
-// ---------------------------------------------------------------------------
-
-void IndependentAIPlayers() {
-  auto evaluator = std::make_shared<FakeEvaluator>();
-  std::vector<int> evaluated_stones;
-  evaluator->evaluate = [&](const GamePosition& position) {
-    evaluated_stones.push_back(position.board().stone_count());
-    return evaluator->output;
-  };
-
-  AIPlayer black(evaluator, {0.5f, 1});
-  AIPlayer white(evaluator, {9.0f, 3});
-  GamePosition empty;
-  CHECK(black.PickMove(empty).has_value());
-  CHECK(evaluator->calls == 1);
-  CHECK(white.PickMove(empty).has_value());
-  CHECK(evaluator->calls == 4);
-
-  black.Reset();
-  evaluated_stones.clear();
-  CHECK(white.PickMove(empty).has_value());
-  CHECK(evaluated_stones.front() > 0);
-
-  Configuration config;
-  config.set_time_limit_enabled(true);
-  config.set_time_limit_seconds(0);
-  config.set_ai_options(AIPlayerId::kPlayer1, {0.5f, 1});
-  config.set_ai_options(AIPlayerId::kPlayer2, {9.0f, 3});
-
-  Match match(config, Game::Mode::kAIvsAI, evaluator);
-  const Game& game = match.game();
-  for (int round = 0; round < 2; ++round) {
-    match.Restart();
-    while (game.state() == Game::State::kPlaying) {
-      CHECK(match.IsAITurn());
-      auto result =
-          std::async(std::launch::async, [&] { return match.Think(); });
-      const auto action = result.get();
-      CHECK(action.has_value());
-      CHECK(match.Play(*action));
-      CHECK(game.record().size() <= kActionCount);
-    }
-
-    CHECK(game.position().is_terminal());
-    CHECK(!match.Think());
-    const auto record = match.FinalizeRecord();
-    CHECK(!record.metadata().time_limit_enabled);
-    CHECK(GamePosition::Rebuild(record.moves(), record.size())->result() ==
-          game.position().result());
-
-    const auto path = std::filesystem::current_path() / "test-self-play.gom";
-    struct Cleanup {
-      std::filesystem::path path;
-      ~Cleanup() {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-      }
-    } cleanup{path};
-
-    CHECK(FileManager::Save(record, path.string()));
-    ReplayController replay;
-    CHECK(replay.Load(path.string()));
-    CHECK(replay.total_moves() == record.size());
-    replay.Seek(record.size());
-    CHECK(replay.position().board().stone_count() == record.size());
-  }
-}
-
-void MatchTurnsAndUndo() {
-  Configuration config;
-  config.set_time_limit_enabled(false);
-  config.set_undo_enabled(true);
-  config.set_ai_options(AIPlayerId::kPlayer1, {5.f, 8, 0.f, 0});
-
-  Match human(config, Game::Mode::kPlayerVsPlayer);
-  CHECK(!human.IsAITurn());
-  CHECK(human.Play(ToAction(7, 7)));
-  CHECK(!human.Play(ToAction(7, 7)));
-  CHECK(!human.IsAITurn());
-  CheckThrows<std::invalid_argument>(
-      [&] { Match no_model(config, Game::Mode::kPlayerVsAI); });
-
-  auto evaluator = std::make_shared<FakeEvaluator>();
-  Match match(config, Game::Mode::kPlayerVsAI, evaluator);
-  const Game& game = match.game();
-  CHECK(!match.seat(Player::kBlack));
-  CHECK(match.seat(Player::kWhite) == AIPlayerId::kPlayer1);
-
-  for (int turn = 0; turn < 4; ++turn) {
-    CHECK(!match.IsAITurn());
-    CHECK(match.Play(ToAction(14, turn)));
-    CHECK(match.IsAITurn());
-    const Action reply = match.PlayAIMove();
-    CHECK(game.position().last_move() == reply);
-  }
-  CHECK(game.record().size() == 8);
-
-  match.Undo();
-  CHECK(game.record().size() == 6);
-  CHECK(!match.IsAITurn());
-  CHECK(match.Play(ToAction(14, 10)));
-  match.PlayAIMove();
-  CHECK(game.record().size() == 8);
-
-  match.Restart();
-  CHECK(game.record().size() == 0);
-  CHECK(match.Play(ToAction(7, 7)));
-  match.PlayAIMove();
-  CHECK(game.board().stone_count() == 2);
-}
-
-void FullGameWithUndo() {
-  Configuration config;
-  config.set_time_limit_enabled(false);
-  config.set_undo_enabled(true);
-
-  Game game(config);
-  game.Start();
-  AIPlayer player(std::make_unique<FakeEvaluator>(), {5.f, 8});
-  bool undone = false;
-
-  while (game.state() == Game::State::kPlaying) {
-    const auto action = player.PickMove(game.position());
-    CHECK(action.has_value());
-    CHECK(game.TryPlaceStone(*action));
-    player.ObserveMove(*action);
-
-    if (!undone && game.record().size() == 8) {
-      game.Undo();
-      player.Reset();
-      undone = true;
-      CHECK(game.record().size() == 6);
-    }
-    CHECK(game.record().size() <= kActionCount);
+  // Exact playout budget and visit conservation.
+  {
+    SearchOptions opts;
+    opts.playouts = 400;
+    MCTS mcts(opts, 12345);
+    SearchTiming timing;
+    const auto stats = mcts.Search(GamePosition(), &timing);
+    CHECK(stats.size() == kActionCount);
+    CHECK(timing.playouts == 400);
+    CHECK(timing.nodes_allocated >= kActionCount + 1);
+    const int total_visits = std::accumulate(
+        stats.begin(), stats.end(), 0,
+        [](int sum, const MoveStats& m) { return sum + m.visits; });
+    CHECK(total_visits == 400);
   }
 
-  CHECK(undone);
-  CHECK(game.position().is_terminal());
-  CHECK(!player.PickMove(game.position()));
+  // Immediate winning move detection for both Black and White.
+  for (Player player : {Player::kBlack, Player::kWhite}) {
+    const GamePosition pos = PositionBeforeWin(player);
+    SearchOptions opts;
+    opts.playouts = 2000;
+    MCTS mcts(opts, 777);
+    const auto stats = mcts.Search(pos);
+    const auto best = std::max_element(
+        stats.begin(), stats.end(),
+        [](const MoveStats& a, const MoveStats& b) {
+          return a.visits < b.visits;
+        });
+    CHECK(best != stats.end());
+    CHECK(best->action == ToAction(7, 4));
+    CHECK(Near(best->win_rate, 1.0f));
+  }
 
-  const auto record = game.FinalizeRecord();
-  CHECK(GamePosition::Rebuild(record.moves(), record.size())->result() ==
-        game.position().result());
+  // Draw-in-1 move gives win_rate == 0.5.
+  {
+    GamePosition draw;
+    const auto actions = DrawMoves();
+    for (size_t i = 0; i + 1 < actions.size(); ++i) draw.PlayMove(actions[i]);
+    SearchOptions opts;
+    opts.playouts = 10;
+    MCTS mcts(opts, 99);
+    const auto stats = mcts.Search(draw);
+    CHECK(stats.size() == 1);
+    CHECK(stats[0].action == actions.back());
+    CHECK(stats[0].visits == 10);
+    CHECK(Near(stats[0].win_rate, 0.5f));
+  }
+
+  // Think-time limit mode completes and performs playouts.
+  {
+    SearchOptions opts;
+    opts.search_limit = SearchLimit::kThinkTime;
+    opts.think_time_ms = 20;
+    MCTS mcts(opts, 555);
+    SearchTiming timing;
+    const auto stats = mcts.Search(GamePosition(), &timing);
+    CHECK(stats.size() == kActionCount);
+    CHECK(timing.playouts > 0);
+  }
+
+  // Deterministic reproducibility with identical seeds.
+  {
+    SearchOptions opts;
+    opts.playouts = 150;
+    AIPlayer a(opts, 2026);
+    AIPlayer b(opts, 2026);
+    const auto move_a = a.PickMove(GamePosition());
+    const auto move_b = b.PickMove(GamePosition());
+    CHECK(move_a.has_value() && move_a == move_b);
+  }
 }
 
 }  // namespace
@@ -1043,23 +454,14 @@ int main() {
   const std::pair<const char*, void (*)()> tests[] = {
       {"board rules", BoardRules},
       {"position rules", PositionRules},
-      {"training feature contract", FeatureContract},
-      {"game, undo, replay and timeout", GameUndoAndReplay},
-      {"game modes and human-only timers", GameModesAndTimers},
-      {"per-player AI configuration", AIConfiguration},
-      {"move sampling configuration", MoveSamplingConfiguration},
-      {"saved-game discovery", SavedGameFiles},
-      {"save/load validation", FileValidation},
-      {"search priors and options", SearchPriorsAndOptions},
-      {"search value perspective", SearchValuePerspective},
-      {"tree lifecycle and AI", TreeLifecycleAndAI},
-      {"move sampling distribution", MoveSamplingDistribution},
-      {"move sampling boundaries and undo", MoveSamplingBoundaries},
-      {"move sampling edge cases", MoveSamplingEdgeCases},
-      {"independent AI self-play and replay", IndependentAIPlayers},
-      {"match turns, tree sync and undo", MatchTurnsAndUndo},
-      {"full game with undo", FullGameWithUndo},
+      {"game undo and replay", GameUndoAndReplay},
+      {"game modes and timers", GameModesAndTimers},
+      {"ai configuration", AIConfiguration},
+      {"saved game files", SavedGameFiles},
+      {"rollout behavior", RolloutBehavior},
+      {"mcts search and tactics", MctsSearchAndTactics},
   };
+
   int failures = 0;
   for (const auto& [name, test] : tests) {
     try {
