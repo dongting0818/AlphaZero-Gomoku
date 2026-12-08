@@ -4,7 +4,7 @@
 #include <optional>
 
 #include "mcts.h"
-#include "rollout.h"
+#include "rng.h"
 
 // Selects moves for an AI player using pure MCTS.
 class AIPlayer {
@@ -24,5 +24,5 @@ class AIPlayer {
 
  private:
   MCTS mcts_;
-  FastRng rng_;
+  Rng rng_;
 };

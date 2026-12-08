@@ -1,28 +1,17 @@
 #pragma once
 
-#include <cstdint>
-
 #include "game_position.h"
+#include "rng.h"
 
-// Fast 64-bit PRNG (SplitMix64) suitable for per-thread MCTS rollouts.
-class FastRng {
- public:
-  explicit FastRng(std::uint64_t seed = 0x9e3779b97f4a7c15ULL);
+// Twice-wins score encoding to keep draw (+0.5) as an integer.
+inline constexpr int kWinScore = 2;
+inline constexpr int kDrawScore = 1;
+inline constexpr int kLossScore = 0;
 
-  std::uint64_t NextU64();
-
-  // Returns a uniformly distributed integer in [0, bound).
-  int NextIndex(int bound);
-
- private:
-  std::uint64_t state_;
-};
-
-// Returns the terminal outcome in twice-wins scale from `player`'s perspective:
-//   2 = win, 1 = draw, 0 = loss.
-int TerminalTwiceWins(const GamePosition& position, Player player);
+// Returns the terminal outcome from `player`'s perspective (win=2, draw=1,
+// loss=0).
+int TerminalScore(const GamePosition& position, Player player);
 
 // Runs a uniform random rollout from `position` to a terminal state.
-// Returns the outcome in twice-wins scale from `position.current_player()`'s
-// perspective (2 = win, 1 = draw, 0 = loss).
-int RunRandomRollout(GamePosition position, FastRng& rng);
+// Returns the outcome from `position.current_player()`'s perspective.
+int Rollout(GamePosition position, Rng& rng);

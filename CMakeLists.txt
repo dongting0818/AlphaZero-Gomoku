@@ -29,6 +29,7 @@ add_library(gomoku_core STATIC
   src/match.cpp
   src/mcts.cpp
   src/replay_controller.cpp
+  src/rng.cpp
   src/rollout.cpp
   src/search_options.cpp
   src/simulation.cpp

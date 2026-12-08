@@ -345,19 +345,19 @@ void SavedGameFiles() {
 // ---------------------------------------------------------------------------
 
 void RolloutBehavior() {
-  FastRng rng(42);
+  Rng rng(42);
   for (int i = 0; i < 20; ++i) {
-    const int outcome = RunRandomRollout(GamePosition(), rng);
-    CHECK(outcome == 0 || outcome == 1 || outcome == 2);
+    const int score = Rollout(GamePosition(), rng);
+    CHECK(score == kLossScore || score == kDrawScore || score == kWinScore);
   }
 
   for (Player player : {Player::kBlack, Player::kWhite}) {
     auto win = PositionBeforeWin(player);
     win.PlayMove(ToAction(7, 4));
-    CHECK(TerminalTwiceWins(win, player) == 2);
-    CHECK(TerminalTwiceWins(win, Opponent(player)) == 0);
+    CHECK(TerminalScore(win, player) == kWinScore);
+    CHECK(TerminalScore(win, Opponent(player)) == kLossScore);
     // Current player after winning move is Opponent(player), who lost.
-    CHECK(RunRandomRollout(win, rng) == 0);
+    CHECK(Rollout(win, rng) == kLossScore);
   }
 }
 
