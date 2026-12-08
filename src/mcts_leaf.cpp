@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -15,14 +16,21 @@ namespace mcts_internal {
 
 std::vector<MoveStats> SearchLeaf(const GamePosition& position,
                                   const SearchOptions& options,
-                                  std::uint64_t seed, SearchTiming* timing) {
+                                  std::uint64_t seed, PoolCache& pool_cache,
+                                  SearchTiming* timing) {
+  if (pool_cache.seq_pools.empty()) {
+    pool_cache.seq_pools.resize(1);
+  }
+  auto& pool = pool_cache.seq_pools[0];
+  pool.Reset();
+
   // Expand the root before starting playout batches.
-  mcts_seq::TreeNode root(nullptr, kNoAction);
+  mcts_seq::TreeNode root;
   std::int64_t node_count = 1;
 
   {
     PhaseTimer timer(timing, &SearchTiming::expansion_ms);
-    node_count += mcts_seq::ExpandChildren(&root, position);
+    node_count += mcts_seq::ExpandChildren(&root, position, pool);
   }
 
   const int num_threads = options.threads;
@@ -71,7 +79,7 @@ std::vector<MoveStats> SearchLeaf(const GamePosition& position,
 
           if (!sim.is_terminal() && leaf->visits > 0) {
             PhaseTimer timer(timing, &SearchTiming::expansion_ms);
-            leaf = mcts_seq::Expansion(leaf, sim, node_count);
+            leaf = mcts_seq::Expansion(leaf, sim, pool, node_count);
           }
 
           batch_score = 0;
@@ -118,9 +126,10 @@ std::vector<MoveStats> SearchLeaf(const GamePosition& position,
 
   // Collect visit counts and win rates for all root candidate moves.
   std::vector<MoveStats> stats;
-  stats.reserve(root.children.size());
+  stats.reserve(static_cast<std::size_t>(root.child_count));
 
-  for (const mcts_seq::TreeNode& child : root.children) {
+  for (int i = 0; i < root.child_count; ++i) {
+    const mcts_seq::TreeNode& child = root.children[i];
     stats.push_back({child.action, child.visits, child.WinRate()});
   }
 

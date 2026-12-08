@@ -20,7 +20,9 @@ std::uint64_t ResolveSeed(std::optional<std::uint64_t> seed) {
 }  // namespace
 
 MCTS::MCTS(SearchOptions options, std::optional<std::uint64_t> seed)
-    : options_(options), seed_(ResolveSeed(seed)) {
+    : options_(options),
+      seed_(ResolveSeed(seed)),
+      pool_cache_(std::make_unique<mcts_internal::PoolCache>()) {
   if (!options_.IsValid()) {
     throw std::invalid_argument("MCTS requires valid SearchOptions");
   }
@@ -40,11 +42,14 @@ std::vector<MoveStats> MCTS::Search(const GamePosition& position,
   // Dispatch to the configured OpenMP parallelization strategy.
   switch (options_.parallel_strategy) {
     case ParallelStrategy::kTree:
-      return mcts_internal::SearchTree(position, options_, search_seed, timing);
+      return mcts_internal::SearchTree(position, options_, search_seed,
+                                       *pool_cache_, timing);
     case ParallelStrategy::kRoot:
-      return mcts_internal::SearchRoot(position, options_, search_seed, timing);
+      return mcts_internal::SearchRoot(position, options_, search_seed,
+                                       *pool_cache_, timing);
     case ParallelStrategy::kLeaf:
-      return mcts_internal::SearchLeaf(position, options_, search_seed, timing);
+      return mcts_internal::SearchLeaf(position, options_, search_seed,
+                                       *pool_cache_, timing);
   }
 
   return {};
