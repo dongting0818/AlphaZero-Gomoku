@@ -6,12 +6,12 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory>
-#include <utility>
 #include <vector>
 
+#include "node_pool.h"
 #include "omp_sync.h"
 #include "rng.h"
 #include "rollout.h"
@@ -30,8 +30,19 @@ struct TreeNode {
   int pending_visits = 0;
 
   OmpNodeLock lock;
-  std::unique_ptr<TreeNode[]> children;
+  TreeNode* children = nullptr;
   int child_count = 0;
+
+  // Initializes node fields when reusing a pooled slot across searches.
+  void Reset(TreeNode* parent_node, Action move) {
+    parent = parent_node;
+    action = move;
+    visits = 0;
+    twice_wins = 0;
+    pending_visits = 0;
+    children = nullptr;
+    child_count = 0;
+  }
 
   // Node statistics are guarded by the parent's lock (or own lock for root).
   OmpNodeLock& stats_lock() { return parent ? parent->lock : lock; }
@@ -79,7 +90,7 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
                     const SearchOptions& options) {
   assert(node.child_count > 0);
 
-  TreeNode* best_child = nullptr;
+  TreeNode* best_child = &node.children[0];
   float best_uct = -std::numeric_limits<float>::infinity();
   const float log_parent_visits =
       parent_count > 1.0f ? std::log(parent_count) : 0.0f;
@@ -102,18 +113,14 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
   return best_child;
 }
 
-// Allocates child nodes for all legal moves from `position`.
-std::unique_ptr<TreeNode[]> BuildChildren(TreeNode* parent,
-                                          const GamePosition& position,
-                                          int& out_count) {
-  std::array<Action, kActionCount> actions{};
-  out_count = position.FillLegalActions(actions);
-  if (out_count == 0) return nullptr;
+// Allocates child nodes from `pool` and initializes them with `actions`.
+TreeNode* BuildChildren(TreeNode* parent, const Action* actions, int count,
+                        NodePool<TreeNode>& pool) {
+  if (count == 0) return nullptr;
 
-  auto children = std::make_unique<TreeNode[]>(static_cast<size_t>(out_count));
-  for (int i = 0; i < out_count; ++i) {
-    children[i].parent = parent;
-    children[i].action = actions[i];
+  TreeNode* children = pool.AllocateArray(static_cast<std::size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    children[i].Reset(parent, actions[i]);
   }
 
   return children;
@@ -168,11 +175,13 @@ TreeNode* Selection(TreeNode* root, GamePosition& sim,
   return node;
 }
 
-// Expands `leaf` under lock; records a collision if another thread beat us.
+// Computes legal moves outside the lock, then allocates from `pool` under lock
+// only if no other thread has expanded `leaf` yet.
 TreeNode* Expansion(TreeNode* leaf, GamePosition& sim,
-                    std::vector<TreeNode*>& path, SearchTiming& local_timing) {
-  int count = 0;
-  auto children = BuildChildren(leaf, sim, count);
+                    std::vector<TreeNode*>& path, NodePool<TreeNode>& pool,
+                    SearchTiming& local_timing) {
+  std::array<Action, kActionCount> actions{};
+  const int count = sim.FillLegalActions(actions);
   if (count == 0) return leaf;
 
   OmpLockGuard guard(leaf->lock);
@@ -181,7 +190,7 @@ TreeNode* Expansion(TreeNode* leaf, GamePosition& sim,
     return leaf;
   }
 
-  leaf->children = std::move(children);
+  leaf->children = BuildChildren(leaf, actions.data(), count, pool);
   leaf->child_count = count;
   local_timing.nodes_allocated += count;
 
@@ -216,8 +225,8 @@ void Backpropagation(const std::vector<TreeNode*>& path, int score) {
 // Executes one full MCTS playout on the shared locked tree.
 void RunPlayout(TreeNode& root, const GamePosition& position,
                 const SearchOptions& options, Rng& rng,
-                std::vector<TreeNode*>& path, SearchTiming& local_timing,
-                SearchTiming* timer_ptr) {
+                std::vector<TreeNode*>& path, NodePool<TreeNode>& pool,
+                SearchTiming& local_timing, SearchTiming* timer_ptr) {
   GamePosition sim = position;
   path.clear();
 
@@ -233,7 +242,7 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
   // 2. Expansion
   if (!sim.is_terminal() && should_expand) {
     PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
-    node = Expansion(node, sim, path, local_timing);
+    node = Expansion(node, sim, path, pool, local_timing);
   }
 
   // 3. Simulation
@@ -264,26 +273,48 @@ int CountPending(const TreeNode& node) {
 
 }  // namespace
 
+// Owns per-thread node pools for Tree parallelization across Search() calls.
+struct TreePoolCache {
+  std::vector<NodePool<TreeNode>> pools;
+};
+
+void DestroyTreePoolCache(TreePoolCache* cache) { delete cache; }
+
 std::vector<MoveStats> SearchTree(const GamePosition& position,
                                   const SearchOptions& options,
-                                  std::uint64_t seed, SearchTiming* timing) {
+                                  std::uint64_t seed, PoolCache& pool_cache,
+                                  SearchTiming* timing) {
+  const int num_threads = options.threads;
+
+  // Reuse per-thread pools across searches, rewinding cursors before each move.
+  if (!pool_cache.tree_pools) {
+    pool_cache.tree_pools.reset(new TreePoolCache());
+  }
+  auto& pools = pool_cache.tree_pools->pools;
+  if (pools.size() < static_cast<std::size_t>(num_threads)) {
+    pools.resize(static_cast<std::size_t>(num_threads));
+  }
+  for (int i = 0; i < num_threads; ++i) {
+    pools[static_cast<std::size_t>(i)].Reset();
+  }
+
   // Expand the root before starting parallel playouts.
   TreeNode root;
   std::int64_t root_nodes = 1;
 
   {
     PhaseTimer timer(timing, &SearchTiming::expansion_ms);
-    int count = 0;
-    root.children = BuildChildren(&root, position, count);
+    std::array<Action, kActionCount> actions{};
+    const int count = position.FillLegalActions(actions);
+    root.children = BuildChildren(&root, actions.data(), count, pools[0]);
     root.child_count = count;
     root_nodes += count;
   }
 
-  const int num_threads = options.threads;
   const Clock::time_point deadline =
       Clock::now() + std::chrono::milliseconds(options.think_time_ms);
 
-  std::vector<SearchTiming> worker_timings(static_cast<size_t>(num_threads));
+  std::vector<SearchTiming> worker_timings(static_cast<std::size_t>(num_threads));
   TeamSync sync;
   sync.Fork();
 
@@ -293,7 +324,9 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
 
     const int worker_id = omp_get_thread_num();
     Rng rng(DeriveWorkerSeed(seed, worker_id));
-    SearchTiming& local_timing = worker_timings[static_cast<size_t>(worker_id)];
+    NodePool<TreeNode>& pool = pools[static_cast<std::size_t>(worker_id)];
+    SearchTiming& local_timing =
+        worker_timings[static_cast<std::size_t>(worker_id)];
     SearchTiming* timer_ptr = timing ? &local_timing : nullptr;
 
     std::vector<TreeNode*> path;
@@ -301,12 +334,14 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
 
     if (options.search_limit == SearchLimit::kThinkTime) {
       while (Clock::now() < deadline) {
-        RunPlayout(root, position, options, rng, path, local_timing, timer_ptr);
+        RunPlayout(root, position, options, rng, path, pool, local_timing,
+                   timer_ptr);
       }
     } else {
 #pragma omp for schedule(dynamic) nowait
       for (int i = 0; i < options.playouts; ++i) {
-        RunPlayout(root, position, options, rng, path, local_timing, timer_ptr);
+        RunPlayout(root, position, options, rng, path, pool, local_timing,
+                   timer_ptr);
       }
     }
 
@@ -325,7 +360,7 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
 
   // Collect visit counts and win rates for all root candidate moves.
   std::vector<MoveStats> stats;
-  stats.reserve(static_cast<size_t>(root.child_count));
+  stats.reserve(static_cast<std::size_t>(root.child_count));
 
   for (int i = 0; i < root.child_count; ++i) {
     const TreeNode& child = root.children[i];

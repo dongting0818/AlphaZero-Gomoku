@@ -4,11 +4,14 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "game_position.h"
+#include "node_pool.h"
 #include "rng.h"
 #include "rollout.h"
 #include "search_options.h"
@@ -49,22 +52,9 @@ inline std::uint64_t DeriveWorkerSeed(std::uint64_t seed, int worker_id) {
          (static_cast<std::uint64_t>(worker_id + 1) * 0x9e3779b97f4a7c15ULL);
 }
 
-// Parallel MCTS strategy entry points (implemented in mcts_tree/root/leaf.cpp).
-std::vector<MoveStats> SearchTree(const GamePosition& position,
-                                  const SearchOptions& options,
-                                  std::uint64_t seed, SearchTiming* timing);
-
-std::vector<MoveStats> SearchRoot(const GamePosition& position,
-                                  const SearchOptions& options,
-                                  std::uint64_t seed, SearchTiming* timing);
-
-std::vector<MoveStats> SearchLeaf(const GamePosition& position,
-                                  const SearchOptions& options,
-                                  std::uint64_t seed, SearchTiming* timing);
-
 }  // namespace mcts_internal
 
-// Single-threaded MCTS tree and phases shared by Root and Leaf strategies.
+// Single-threaded pooled MCTS tree and phases shared by Root and Leaf.
 namespace mcts_seq {
 
 struct TreeNode {
@@ -72,9 +62,18 @@ struct TreeNode {
   Action action = mcts_internal::kNoAction;
   int visits = 0;
   std::int64_t twice_wins = 0;  // win = +2, draw = +1, loss = +0
-  std::vector<TreeNode> children;
+  TreeNode* children = nullptr;
+  int child_count = 0;
 
-  TreeNode(TreeNode* parent, Action action) : parent(parent), action(action) {}
+  // Initializes fields when reusing a pooled node across searches.
+  void Reset(TreeNode* parent_node, Action move) {
+    parent = parent_node;
+    action = move;
+    visits = 0;
+    twice_wins = 0;
+    children = nullptr;
+    child_count = 0;
+  }
 
   float WinRate() const {
     if (visits == 0) return 0.0f;
@@ -86,14 +85,15 @@ struct TreeNode {
 
 // Picks the child with the highest UCT value (unvisited children first).
 inline TreeNode* BestChild(TreeNode* node, float c_uct) {
-  assert(!node->children.empty());
+  assert(node->child_count > 0);
 
-  TreeNode* best_child = nullptr;
+  TreeNode* best_child = &node->children[0];
   float best_uct = -std::numeric_limits<float>::infinity();
   const float log_parent_visits =
       node->visits > 1 ? std::log(static_cast<float>(node->visits)) : 0.0f;
 
-  for (TreeNode& child : node->children) {
+  for (int i = 0; i < node->child_count; ++i) {
+    TreeNode& child = node->children[i];
     if (child.visits == 0) return &child;
 
     const float exploration =
@@ -110,16 +110,20 @@ inline TreeNode* BestChild(TreeNode* node, float c_uct) {
   return best_child;
 }
 
-// Populates `node->children` with all legal moves from `position`.
-inline int ExpandChildren(TreeNode* node, const GamePosition& position) {
+// Allocates child nodes from `pool` for all legal moves from `position`.
+inline int ExpandChildren(TreeNode* node, const GamePosition& position,
+                          NodePool<TreeNode>& pool) {
   std::array<Action, kActionCount> actions{};
   const int count = position.FillLegalActions(actions);
+  if (count == 0) return 0;
 
-  node->children.reserve(static_cast<size_t>(count));
+  TreeNode* children = pool.AllocateArray(static_cast<std::size_t>(count));
   for (int i = 0; i < count; ++i) {
-    node->children.emplace_back(node, actions[i]);
+    children[i].Reset(node, actions[i]);
   }
 
+  node->children = children;
+  node->child_count = count;
   return count;
 }
 
@@ -127,7 +131,7 @@ inline int ExpandChildren(TreeNode* node, const GamePosition& position) {
 inline TreeNode* Selection(TreeNode* root, GamePosition& sim, float c_uct) {
   TreeNode* node = root;
 
-  while (!node->children.empty()) {
+  while (node->child_count > 0) {
     node = BestChild(node, c_uct);
     sim.PlayMove(node->action);
   }
@@ -137,19 +141,19 @@ inline TreeNode* Selection(TreeNode* root, GamePosition& sim, float c_uct) {
 
 // Expands a visited non-terminal leaf and steps into its first child.
 inline TreeNode* Expansion(TreeNode* leaf, GamePosition& sim,
-                           std::int64_t& node_count) {
+                           NodePool<TreeNode>& pool, std::int64_t& node_count) {
   if (sim.is_terminal() || leaf->visits == 0) {
     return leaf;
   }
 
-  const int added = ExpandChildren(leaf, sim);
+  const int added = ExpandChildren(leaf, sim, pool);
   node_count += added;
 
   if (added == 0) {
     return leaf;
   }
 
-  TreeNode* child = &leaf->children.front();
+  TreeNode* child = &leaf->children[0];
   sim.PlayMove(child->action);
 
   return child;
@@ -171,3 +175,33 @@ inline void Backpropagation(TreeNode* node, int score, int count = 1) {
 }
 
 }  // namespace mcts_seq
+
+namespace mcts_internal {
+
+struct TreePoolCache;
+void DestroyTreePoolCache(TreePoolCache* cache);
+
+// Reusable per-MCTS pool storage persisted across Search() calls.
+struct PoolCache {
+  std::vector<NodePool<mcts_seq::TreeNode>> seq_pools;
+  std::unique_ptr<TreePoolCache, decltype(&DestroyTreePoolCache)> tree_pools{
+      nullptr, &DestroyTreePoolCache};
+};
+
+// Parallel MCTS strategy entry points (implemented in mcts_tree/root/leaf.cpp).
+std::vector<MoveStats> SearchTree(const GamePosition& position,
+                                  const SearchOptions& options,
+                                  std::uint64_t seed, PoolCache& pool_cache,
+                                  SearchTiming* timing);
+
+std::vector<MoveStats> SearchRoot(const GamePosition& position,
+                                  const SearchOptions& options,
+                                  std::uint64_t seed, PoolCache& pool_cache,
+                                  SearchTiming* timing);
+
+std::vector<MoveStats> SearchLeaf(const GamePosition& position,
+                                  const SearchOptions& options,
+                                  std::uint64_t seed, PoolCache& pool_cache,
+                                  SearchTiming* timing);
+
+}  // namespace mcts_internal

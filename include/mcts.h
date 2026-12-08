@@ -1,14 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "game_position.h"
 #include "search_options.h"
 
+namespace mcts_internal {
+struct PoolCache;
+}
+
 // Pure Monte Carlo Tree Search engine with OpenMP parallelization
-// (Tree, Root, and Leaf strategies).
+// (Tree, Root, and Leaf strategies) and reusable node pools.
 class MCTS {
  public:
   explicit MCTS(SearchOptions options = {},
@@ -26,4 +31,5 @@ class MCTS {
  private:
   SearchOptions options_;
   std::uint64_t seed_;
+  std::unique_ptr<mcts_internal::PoolCache> pool_cache_;
 };

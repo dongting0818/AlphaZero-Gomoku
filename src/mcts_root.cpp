@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -15,10 +16,15 @@ namespace mcts_internal {
 
 std::vector<MoveStats> SearchRoot(const GamePosition& position,
                                   const SearchOptions& options,
-                                  std::uint64_t seed, SearchTiming* timing) {
+                                  std::uint64_t seed, PoolCache& pool_cache,
+                                  SearchTiming* timing) {
   const int num_threads = options.threads;
   const Clock::time_point deadline =
       Clock::now() + std::chrono::milliseconds(options.think_time_ms);
+
+  if (pool_cache.seq_pools.size() < static_cast<std::size_t>(num_threads)) {
+    pool_cache.seq_pools.resize(static_cast<std::size_t>(num_threads));
+  }
 
   std::array<Action, kActionCount> legal_actions{};
   const int num_actions = position.FillLegalActions(legal_actions);
@@ -28,7 +34,7 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
     std::vector<std::int64_t> twice_wins;
     SearchTiming timing;
   };
-  std::vector<WorkerOutput> outputs(static_cast<size_t>(num_threads));
+  std::vector<WorkerOutput> outputs(static_cast<std::size_t>(num_threads));
 
   const int base_playouts = options.playouts / num_threads;
   const int extra_playouts = options.playouts % num_threads;
@@ -36,22 +42,25 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
   TeamSync sync;
   sync.Fork();
 
-  // Each thread builds an independent lock-free search tree.
+  // Each thread builds an independent lock-free tree using its reusable pool.
 #pragma omp parallel num_threads(num_threads)
   {
     sync.Enter();
 
     const int worker_id = omp_get_thread_num();
     Rng rng(DeriveWorkerSeed(seed, worker_id));
-    WorkerOutput& out = outputs[static_cast<size_t>(worker_id)];
+    auto& pool = pool_cache.seq_pools[static_cast<std::size_t>(worker_id)];
+    pool.Reset();
+
+    WorkerOutput& out = outputs[static_cast<std::size_t>(worker_id)];
     SearchTiming* timer_ptr = timing ? &out.timing : nullptr;
 
-    mcts_seq::TreeNode root(nullptr, kNoAction);
+    mcts_seq::TreeNode root;
     std::int64_t node_count = 1;
 
     {
       PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
-      node_count += mcts_seq::ExpandChildren(&root, position);
+      node_count += mcts_seq::ExpandChildren(&root, position, pool);
     }
 
     const int quota = base_playouts + (worker_id < extra_playouts ? 1 : 0);
@@ -76,7 +85,7 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
       // 2. Expansion
       if (!sim.is_terminal() && node->visits > 0) {
         PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
-        node = mcts_seq::Expansion(node, sim, node_count);
+        node = mcts_seq::Expansion(node, sim, pool, node_count);
       }
 
       // 3. Simulation
@@ -98,13 +107,11 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
     out.timing.playouts = playouts;
     out.timing.nodes_allocated = node_count;
 
-    out.visits.resize(static_cast<size_t>(num_actions), 0);
-    out.twice_wins.resize(static_cast<size_t>(num_actions), 0);
+    out.visits.resize(static_cast<std::size_t>(num_actions), 0);
+    out.twice_wins.resize(static_cast<std::size_t>(num_actions), 0);
     for (int i = 0; i < num_actions; ++i) {
-      out.visits[static_cast<size_t>(i)] =
-          root.children[static_cast<size_t>(i)].visits;
-      out.twice_wins[static_cast<size_t>(i)] =
-          root.children[static_cast<size_t>(i)].twice_wins;
+      out.visits[static_cast<std::size_t>(i)] = root.children[i].visits;
+      out.twice_wins[static_cast<std::size_t>(i)] = root.children[i].twice_wins;
     }
 
     sync.Leave();
@@ -112,26 +119,26 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
   sync.Join();
 
   // Merge root statistics across all independent worker trees.
-  std::vector<MoveStats> merged(static_cast<size_t>(num_actions));
-  std::vector<std::int64_t> total_twice_wins(static_cast<size_t>(num_actions),
-                                             0);
+  std::vector<MoveStats> merged(static_cast<std::size_t>(num_actions));
+  std::vector<std::int64_t> total_twice_wins(
+      static_cast<std::size_t>(num_actions), 0);
 
   for (int i = 0; i < num_actions; ++i) {
-    merged[static_cast<size_t>(i)].action = legal_actions[i];
+    merged[static_cast<std::size_t>(i)].action = legal_actions[i];
   }
 
   for (const WorkerOutput& out : outputs) {
     if (timing) *timing += out.timing;
 
     for (int i = 0; i < num_actions; ++i) {
-      const auto idx = static_cast<size_t>(i);
+      const auto idx = static_cast<std::size_t>(i);
       merged[idx].visits += out.visits[idx];
       total_twice_wins[idx] += out.twice_wins[idx];
     }
   }
 
   for (int i = 0; i < num_actions; ++i) {
-    const auto idx = static_cast<size_t>(i);
+    const auto idx = static_cast<std::size_t>(i);
     if (merged[idx].visits > 0) {
       merged[idx].win_rate =
           static_cast<float>(total_twice_wins[idx]) /
