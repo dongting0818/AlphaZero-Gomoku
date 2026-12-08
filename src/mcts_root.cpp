@@ -43,8 +43,10 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
 
     const int worker_id = omp_get_thread_num();
     Rng rng(DeriveWorkerSeed(seed, worker_id));
-    WorkerOutput& out = outputs[static_cast<size_t>(worker_id)];
-    SearchTiming* timer_ptr = timing ? &out.timing : nullptr;
+
+    // Accumulate timing on the thread stack to avoid false sharing in the loop.
+    SearchTiming local_timing{};
+    SearchTiming* timer_ptr = timing ? &local_timing : nullptr;
 
     mcts_seq::TreeNode root(nullptr, kNoAction);
     std::int64_t node_count = 1;
@@ -95,9 +97,11 @@ std::vector<MoveStats> SearchRoot(const GamePosition& position,
       ++playouts;
     }
 
-    out.timing.playouts = playouts;
-    out.timing.nodes_allocated = node_count;
+    local_timing.playouts = playouts;
+    local_timing.nodes_allocated = node_count;
 
+    WorkerOutput& out = outputs[static_cast<size_t>(worker_id)];
+    out.timing = local_timing;
     out.visits.resize(static_cast<size_t>(num_actions), 0);
     out.twice_wins.resize(static_cast<size_t>(num_actions), 0);
     for (int i = 0; i < num_actions; ++i) {

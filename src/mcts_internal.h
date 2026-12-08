@@ -4,6 +4,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -18,6 +19,7 @@ namespace mcts_internal {
 using Clock = std::chrono::steady_clock;
 
 inline constexpr Action kNoAction = -1;
+inline constexpr std::size_t kCacheLineSize = 64;
 
 // Scoped timer that accumulates elapsed milliseconds into a SearchTiming field.
 // Avoids Clock::now() completely when `timing` is nullptr.

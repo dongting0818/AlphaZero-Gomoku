@@ -22,7 +22,8 @@ namespace {
 
 // Shared-tree MCTS node protected by a per-node OpenMP lock, tracking in-flight
 // `pending_visits` for Virtual Loss / WU-UCT exploration.
-struct TreeNode {
+// Cache-line aligned to prevent false sharing between adjacent sibling nodes.
+struct alignas(kCacheLineSize) TreeNode {
   TreeNode* parent = nullptr;
   Action action = kNoAction;
   int visits = 0;
@@ -293,7 +294,9 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
 
     const int worker_id = omp_get_thread_num();
     Rng rng(DeriveWorkerSeed(seed, worker_id));
-    SearchTiming& local_timing = worker_timings[static_cast<size_t>(worker_id)];
+
+    // Accumulate timing on the thread stack to avoid false sharing in the loop.
+    SearchTiming local_timing{};
     SearchTiming* timer_ptr = timing ? &local_timing : nullptr;
 
     std::vector<TreeNode*> path;
@@ -309,6 +312,8 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
         RunPlayout(root, position, options, rng, path, local_timing, timer_ptr);
       }
     }
+
+    worker_timings[static_cast<size_t>(worker_id)] = local_timing;
 
     sync.Leave();
   }
