@@ -163,13 +163,15 @@ void SearchPhaseTiming() {
     }
   } winning;
 
-  search.Reset();
-  search.Search(before_win, winning, &timing);
-  timing = {1e6, 1e6, 1e6, 1e6};
   search.Search(before_win, winning, &timing);
   CHECK(winning.calls == 1);
-  CHECK(timing.evaluation_ms == 0.0);
-  CHECK(timing.expansion_ms == 0.0);
+  timing = {1e6, 1e6, 1e6, 1e6};
+  search.Search(before_win, winning, &timing);
+  CHECK(winning.calls == 2);
+  CHECK(timing.batches == 1);
+  CHECK(timing.batched_positions == 1);
+  CHECK(timing.evaluation_ms < 1e6);
+  CHECK(timing.expansion_ms < 1e6);
 
   class UniformEvaluator : public PolicyValueEvaluator {
    public:
@@ -195,8 +197,6 @@ void SearchPhaseTiming() {
     CHECK(action == untimed.PickMove(position));
     CHECK(timing.evaluation_ms < 1e6);
     position.PlayMove(*action);
-    timed.ObserveMove(*action);
-    untimed.ObserveMove(*action);
   }
 
   timed.PickMove(terminal, &timing);
@@ -232,7 +232,7 @@ void AlternatingColorsAndLogs() {
   CHECK(moves_text.rfind(
             "game,move,player_id,color,row,col,think_ms,selection_ms,"
             "expansion_ms,evaluation_ms,inference_ms,backup_ms,playouts,"
-            "batches,batched_positions,collisions\n",
+            "batches,batched_positions,collisions,nodes_allocated\n",
             0) == 0);
 
   const auto moves = ReadTable(moves_text);
@@ -254,7 +254,7 @@ void AlternatingColorsAndLogs() {
 
     for (size_t move = 0; move < 9; ++move) {
       const auto& row = moves[game * 9 + move];
-      CHECK(row.size() == 16);
+      CHECK(row.size() == 17);
       CHECK(std::stoul(row[0]) == game + 1);
       CHECK(std::stoul(row[1]) == move + 1);
 
@@ -297,7 +297,7 @@ void AlternatingColorsAndLogs() {
   const auto summary = ReadFile(directory / "summary.txt");
   CHECK(summary.find("status = complete\n") != std::string::npos);
   CHECK(summary.find("completed_games = 3\n") != std::string::npos);
-  CHECK(summary.find("ai_player_2_num_playouts = 2\n") != std::string::npos);
+  CHECK(summary.find("ai_player_2_playouts = 2\n") != std::string::npos);
 
   const auto results = ReadTable(summary, "players");
   CHECK(results.size() == 6);
@@ -334,20 +334,22 @@ void AlternatingColorsAndLogs() {
             "[search]\nplayer_id,color,moves,total_playouts,mean_playouts,"
             "total_batches,mean_batches,total_batched_positions,"
             "mean_batched_positions,total_collisions,mean_collisions,"
+            "total_nodes_allocated,mean_nodes_allocated,"
             "mean_batch_size\n") != std::string::npos);
 
   const auto search = ReadTable(summary, "search");
   CHECK(search.size() == 6);
   for (size_t player = 0; player < 2; ++player) {
     const auto& all = search[player * 3 + 2];
-    CHECK(all.size() == 12);
+    CHECK(all.size() == 14);
     CHECK(all[1] == "all");
     CHECK(std::stoi(all[2]) == search_moves[player]);
     CHECK(std::stoi(all[3]) == search_playouts[player]);
     CHECK(std::stod(all[4]) == static_cast<double>(player + 1));
     CHECK(all[5] == all[7]);
     CHECK(all[9] == "0" && all[10] == "0.000000");
-    CHECK(all[11] == "1.000000");
+    CHECK(std::stoi(all[11]) > 0);
+    CHECK(all[13] == "1.000000");
   }
 
   CHECK(progress.str().find("Game 3/3:") != std::string::npos);
@@ -360,7 +362,7 @@ void AlternatingColorsAndLogs() {
   const auto single = ReadFile(second / "summary.txt");
   CHECK(single.find("1,white,0,0,0,0,N/A\n") != std::string::npos);
   CHECK(single.find("2,black,0,think,0.000000,N/A,N/A\n") != std::string::npos);
-  CHECK(single.find("2,black,0,0,N/A,0,N/A,0,N/A,0,N/A,N/A\n") !=
+  CHECK(single.find("2,black,0,0,N/A,0,N/A,0,N/A,0,N/A,0,N/A,N/A\n") !=
         std::string::npos);
 }
 

@@ -633,7 +633,7 @@ void App::DrawSettings() {
 
       ImGui::SetNextItemWidth(kInputWidth);
       if (options.search_limit == SearchLimit::kPlayouts) {
-        ImGui::InputInt("num_playouts", &options.num_playouts);
+        ImGui::InputInt("playouts", &options.playouts);
       } else {
         ImGui::InputInt("think_time_ms", &options.think_time_ms, 100, 1000);
       }
@@ -651,21 +651,21 @@ void App::DrawSettings() {
 
       // Parallel search and batching.
       ImGui::Spacing();
-      int parallel_mode = static_cast<int>(options.parallel_mode);
+      int tree_mode = static_cast<int>(options.tree_mode);
       ImGui::SetNextItemWidth(kInputWidth);
-      if (ImGui::Combo("parallel_mode", &parallel_mode, kParallelModeNames,
-                       IM_ARRAYSIZE(kParallelModeNames))) {
-        options.parallel_mode = static_cast<ParallelMode>(parallel_mode);
+      if (ImGui::Combo("tree_mode", &tree_mode, kTreeModeNames,
+                       IM_ARRAYSIZE(kTreeModeNames))) {
+        options.tree_mode = static_cast<TreeMode>(tree_mode);
       }
 
-      if (options.parallel_mode == ParallelMode::kVirtualLoss) {
+      if (options.tree_mode == TreeMode::kVirtualLoss) {
         ImGui::SetNextItemWidth(kInputWidth);
         ImGui::InputFloat("virtual_loss", &options.virtual_loss, 0.1f, 1.0f,
                           "%.6g");
       }
 
       ImGui::SetNextItemWidth(kInputWidth);
-      ImGui::InputInt("num_threads", &options.num_threads);
+      ImGui::InputInt("threads", &options.threads);
 
       ImGui::SetNextItemWidth(kInputWidth);
       ImGui::InputInt("batch_size", &options.batch_size);

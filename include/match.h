@@ -14,8 +14,7 @@ using Seats = std::array<std::optional<AIPlayerId>, 2>;
 // Returns the default seat assignment for `mode`.
 Seats DefaultSeats(Game::Mode mode);
 
-// Coordinates a Game and its seated AI players, keeping AI search trees
-// synchronized with board moves, undo, and restart.
+// Coordinates a Game and its seated AI players.
 class Match {
  public:
   Match(const Configuration& config, Game::Mode mode, Seats seats,
@@ -23,7 +22,7 @@ class Match {
   Match(const Configuration& config, Game::Mode mode,
         std::shared_ptr<PolicyValueEvaluator> evaluator = nullptr);
 
-  // Plays `action` and updates all AI search trees.
+  // Plays `action` on the board.
   bool Play(Action action);
 
   // Computes the current AI player's move without playing it.
@@ -36,16 +35,14 @@ class Match {
   std::optional<AIPlayerId> seat(Player color) const;
 
   void Update() { game_.Update(); }
-  void Undo();
+  void Undo() { game_.Undo(); }
   void Forfeit() { game_.Forfeit(); }
-  void Restart();
+  void Restart() { game_.Start(); }
   GameRecord FinalizeRecord() { return game_.FinalizeRecord(); }
 
   const Game& game() const { return game_; }
 
  private:
-  void ResetAIs();
-
   Game game_;
   Seats seats_;
   std::array<std::unique_ptr<AIPlayer>, 2> players_;

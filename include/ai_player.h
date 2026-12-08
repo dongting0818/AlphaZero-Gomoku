@@ -22,12 +22,6 @@ class AIPlayer {
   std::optional<Action> PickMove(const GamePosition& position,
                                  SearchTiming* timing = nullptr);
 
-  // Advances the search tree after `action` is played on the board.
-  void ObserveMove(Action action);
-
-  // Resets the search tree.
-  void Reset();
-
  private:
   std::shared_ptr<PolicyValueEvaluator> evaluator_;
   MCTS mcts_;

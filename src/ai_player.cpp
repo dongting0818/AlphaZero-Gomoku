@@ -20,14 +20,14 @@ AIPlayer::AIPlayer(std::shared_ptr<PolicyValueEvaluator> evaluator,
 
 std::optional<Action> AIPlayer::PickMove(const GamePosition& position,
                                          SearchTiming* timing) {
-  const std::vector<MoveVisits> candidates =
+  const std::vector<MoveStats> candidates =
       mcts_.Search(position, *evaluator_, timing);
   if (candidates.empty()) return std::nullopt;
 
   // Find the most visited move (breaking ties by prior, then action index).
   const auto best_move =
       std::max_element(candidates.begin(), candidates.end(),
-                       [](const MoveVisits& a, const MoveVisits& b) {
+                       [](const MoveStats& a, const MoveStats& b) {
                          return std::make_tuple(a.visits, a.prior, -a.action) <
                                 std::make_tuple(b.visits, b.prior, -b.action);
                        });
@@ -44,7 +44,7 @@ std::optional<Action> AIPlayer::PickMove(const GamePosition& position,
   std::vector<double> weights;
   weights.reserve(candidates.size());
 
-  for (const MoveVisits& move : candidates) {
+  for (const MoveStats& move : candidates) {
     weights.push_back(std::pow(static_cast<double>(move.visits) /
                                    static_cast<double>(best_move->visits),
                                exponent));
@@ -53,7 +53,3 @@ std::optional<Action> AIPlayer::PickMove(const GamePosition& position,
   std::discrete_distribution<int> distribution(weights.begin(), weights.end());
   return candidates[distribution(random_)].action;
 }
-
-void AIPlayer::ObserveMove(Action action) { mcts_.ObserveMove(action); }
-
-void AIPlayer::Reset() { mcts_.Reset(); }

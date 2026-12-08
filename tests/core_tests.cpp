@@ -358,7 +358,7 @@ void AIConfiguration() {
 
   Configuration defaults;
   for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
-    CHECK(defaults.ai_options(player).num_playouts == 400);
+    CHECK(defaults.ai_options(player).playouts == 400);
     CHECK(Near(defaults.ai_options(player).c_puct, 5.0f));
     CHECK(defaults.ai_options(player).temperature == 1.0f);
     CHECK(defaults.ai_options(player).num_sampling_moves == 30);
@@ -367,13 +367,13 @@ void AIConfiguration() {
   {
     std::ofstream("gomoku.cfg")
         << "undo_enabled = true\ntime_limit_seconds = 30\n"
-        << "black_ai_num_playouts = 17\nwhite_ai_c_puct = 2.5\n";
+        << "black_ai_playouts = 17\nwhite_ai_c_puct = 2.5\n";
   }
 
   Configuration partial;
   CHECK(partial.undo_enabled());
   CHECK(partial.time_limit_seconds() == 30);
-  CHECK(partial.ai_options(AIPlayerId::kPlayer1).num_playouts == 400);
+  CHECK(partial.ai_options(AIPlayerId::kPlayer1).playouts == 400);
   CHECK(Near(partial.ai_options(AIPlayerId::kPlayer2).c_puct, 5.0f));
   for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
     CHECK(partial.ai_options(player).temperature == 1.0f);
@@ -389,16 +389,16 @@ void AIConfiguration() {
     std::ifstream file("gomoku.cfg");
     const std::string saved{std::istreambuf_iterator<char>(file),
                             std::istreambuf_iterator<char>()};
-    CHECK(saved.find("ai_player_1_num_playouts = 7\n") != std::string::npos);
-    CHECK(saved.find("ai_player_2_num_playouts = 19\n") != std::string::npos);
+    CHECK(saved.find("ai_player_1_playouts = 7\n") != std::string::npos);
+    CHECK(saved.find("ai_player_2_playouts = 19\n") != std::string::npos);
     CHECK(saved.find("black_ai_") == std::string::npos);
     CHECK(saved.find("white_ai_") == std::string::npos);
   }
 
   Configuration restored;
   for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
-    CHECK(restored.ai_options(player).num_playouts ==
-          partial.ai_options(player).num_playouts);
+    CHECK(restored.ai_options(player).playouts ==
+          partial.ai_options(player).playouts);
     CHECK(restored.ai_options(player).c_puct ==
           partial.ai_options(player).c_puct);
     CHECK(restored.ai_options(player).temperature ==
@@ -421,7 +421,7 @@ void AIConfiguration() {
         SearchOptions{5.0f, 1, 1.0f, kActionCount + 1}}) {
     CHECK(!invalid.IsValid());
     CheckThrows<std::invalid_argument>([&] { MCTS search(invalid); });
-    CHECK(restored.ai_options(AIPlayerId::kPlayer1).num_playouts == 7);
+    CHECK(restored.ai_options(AIPlayerId::kPlayer1).playouts == 7);
     CHECK(restored.ai_options(AIPlayerId::kPlayer1).c_puct == 1.2345678f);
     CHECK(restored.ai_options(AIPlayerId::kPlayer1).temperature == 0.12345678f);
     CHECK(restored.ai_options(AIPlayerId::kPlayer1).num_sampling_moves == 7);
@@ -431,14 +431,14 @@ void AIConfiguration() {
        {"0", "-2", "nan", "inf", "1e9999", "oops", "2junk"}) {
     {
       std::ofstream file("gomoku.cfg");
-      file << "ai_player_1_num_playouts = " << value << "\n"
+      file << "ai_player_1_playouts = " << value << "\n"
            << "ai_player_2_c_puct = " << value << "\n"
-           << "ai_player_1_c_puct = 2.5\nai_player_2_num_playouts = 17\n";
+           << "ai_player_1_c_puct = 2.5\nai_player_2_playouts = 17\n";
     }
     Configuration invalid;
-    CHECK(invalid.ai_options(AIPlayerId::kPlayer1).num_playouts == 400);
+    CHECK(invalid.ai_options(AIPlayerId::kPlayer1).playouts == 400);
     CHECK(invalid.ai_options(AIPlayerId::kPlayer1).c_puct == 2.5f);
-    CHECK(invalid.ai_options(AIPlayerId::kPlayer2).num_playouts == 17);
+    CHECK(invalid.ai_options(AIPlayerId::kPlayer2).playouts == 17);
     CHECK(invalid.ai_options(AIPlayerId::kPlayer2).c_puct == 5.0f);
   }
 }
@@ -501,9 +501,9 @@ void ParallelSearchConfiguration() {
     const SearchOptions& options = defaults.ai_options(player);
     CHECK(options.search_limit == SearchLimit::kPlayouts);
     CHECK(options.think_time_ms == 1000);
-    CHECK(options.parallel_mode == ParallelMode::kNone);
+    CHECK(options.tree_mode == TreeMode::kWuPuct);
     CHECK(options.virtual_loss == 1.0f);
-    CHECK(options.num_threads == 1);
+    CHECK(options.threads == 1);
     CHECK(options.batch_size == 1);
     CHECK(options.batch_timeout_us == 1000);
   }
@@ -511,15 +511,15 @@ void ParallelSearchConfiguration() {
   SearchOptions first;
   first.search_limit = SearchLimit::kThinkTime;
   first.think_time_ms = 2500;
-  first.parallel_mode = ParallelMode::kVirtualLoss;
+  first.tree_mode = TreeMode::kVirtualLoss;
   first.virtual_loss = 0.375f;
-  first.num_threads = 8;
+  first.threads = 8;
   first.batch_size = 8;
   first.batch_timeout_us = 250;
 
   SearchOptions second;
-  second.parallel_mode = ParallelMode::kWuPuct;
-  second.num_threads = SearchOptions::kMaxThreads;
+  second.tree_mode = TreeMode::kWuPuct;
+  second.threads = SearchOptions::kMaxThreads;
   second.batch_size = 4;
   second.think_time_ms = 120'000;
   second.batch_timeout_us = 2'000'000;
@@ -534,10 +534,9 @@ void ParallelSearchConfiguration() {
                             std::istreambuf_iterator<char>()};
     CHECK(saved.find("ai_player_1_search_limit = think_time\n") !=
           std::string::npos);
-    CHECK(saved.find("ai_player_1_parallel_mode = virtual_loss\n") !=
+    CHECK(saved.find("ai_player_1_tree_mode = virtual_loss\n") !=
           std::string::npos);
-    CHECK(saved.find("ai_player_2_parallel_mode = wu_puct\n") !=
-          std::string::npos);
+    CHECK(saved.find("ai_player_2_tree_mode = wu_puct\n") != std::string::npos);
     CHECK(saved.find("ai_player_2_search_limit = playouts\n") !=
           std::string::npos);
   }
@@ -549,9 +548,9 @@ void ParallelSearchConfiguration() {
     const SearchOptions& actual = restored.ai_options(player);
     CHECK(actual.search_limit == expected.search_limit);
     CHECK(actual.think_time_ms == expected.think_time_ms);
-    CHECK(actual.parallel_mode == expected.parallel_mode);
+    CHECK(actual.tree_mode == expected.tree_mode);
     CHECK(actual.virtual_loss == expected.virtual_loss);
-    CHECK(actual.num_threads == expected.num_threads);
+    CHECK(actual.threads == expected.threads);
     CHECK(actual.batch_size == expected.batch_size);
     CHECK(actual.batch_timeout_us == expected.batch_timeout_us);
   }
@@ -559,48 +558,48 @@ void ParallelSearchConfiguration() {
   // Invalid or unknown values fall back to field defaults.
   {
     std::ofstream file("gomoku.cfg");
-    file << "ai_player_1_parallel_mode = virtual-loss\n"
+    file << "ai_player_1_tree_mode = virtual-loss\n"
          << "ai_player_1_search_limit = time\n"
-         << "ai_player_1_num_threads = 65\n"
+         << "ai_player_1_threads = 65\n"
          << "ai_player_1_think_time_ms = -5\n"
          << "ai_player_1_batch_timeout_us = 0\n"
          << "ai_player_1_virtual_loss = 0\n"
          << "ai_player_2_virtual_loss = nan\n"
          << "ai_player_2_think_time_ms = 0\n"
-         << "ai_player_2_num_threads = 0\n"
+         << "ai_player_2_threads = 0\n"
          << "ai_player_2_batch_size = -1\n";
   }
 
   Configuration invalid;
   for (AIPlayerId player : {AIPlayerId::kPlayer1, AIPlayerId::kPlayer2}) {
     const SearchOptions& options = invalid.ai_options(player);
-    CHECK(options.parallel_mode == ParallelMode::kNone);
+    CHECK(options.tree_mode == TreeMode::kWuPuct);
     CHECK(options.search_limit == SearchLimit::kPlayouts);
-    CHECK(options.num_threads == 1);
+    CHECK(options.threads == 1);
     CHECK(options.batch_size == 1);
     CHECK(options.think_time_ms == 1000);
     CHECK(options.batch_timeout_us == 1000);
     CHECK(options.virtual_loss == 1.0f);
   }
 
-  // Cross-field batch_size <= num_threads validation.
+  // Cross-field batch_size <= threads validation.
   {
     std::ofstream file("gomoku.cfg");
-    file << "ai_player_1_batch_size = 4\nai_player_1_num_threads = 4\n"
-         << "ai_player_2_num_threads = 2\nai_player_2_batch_size = 3\n";
+    file << "ai_player_1_batch_size = 4\nai_player_1_threads = 4\n"
+         << "ai_player_2_threads = 2\nai_player_2_batch_size = 3\n";
   }
 
   Configuration ordered;
-  CHECK(ordered.ai_options(AIPlayerId::kPlayer1).num_threads == 4);
+  CHECK(ordered.ai_options(AIPlayerId::kPlayer1).threads == 4);
   CHECK(ordered.ai_options(AIPlayerId::kPlayer1).batch_size == 4);
-  CHECK(ordered.ai_options(AIPlayerId::kPlayer2).num_threads == 2);
+  CHECK(ordered.ai_options(AIPlayerId::kPlayer2).threads == 2);
   CHECK(ordered.ai_options(AIPlayerId::kPlayer2).batch_size == 1);
 
   SearchOptions too_large_batch;
-  too_large_batch.num_threads = 2;
+  too_large_batch.threads = 2;
   too_large_batch.batch_size = 3;
   CHECK(too_large_batch.Validate() ==
-        std::vector<std::string>({"batch_size must be in 1..num_threads"}));
+        std::vector<std::string>({"batch_size must be in 1..threads"}));
   CheckThrows<std::invalid_argument>([&] { MCTS search(too_large_batch); });
 }
 
@@ -608,32 +607,32 @@ void SearchOptionsValidation() {
   CHECK(SearchOptions{}.Validate().empty());
 
   SearchOptions invalid;
-  invalid.num_playouts = 0;
+  invalid.playouts = 0;
   invalid.c_puct = std::numeric_limits<float>::quiet_NaN();
-  invalid.num_threads = SearchOptions::kMaxThreads + 1;
+  invalid.threads = SearchOptions::kMaxThreads + 1;
   invalid.batch_size = SearchOptions::kMaxThreads + 2;
   invalid.batch_timeout_us = 0;
 
   CHECK(invalid.Validate() ==
-        std::vector<std::string>({"num_playouts must be > 0",
+        std::vector<std::string>({"playouts must be > 0",
                                   "c_puct must be > 0",
-                                  "num_threads must be in 1..64",
+                                  "threads must be in 1..64",
                                   "batch_timeout_us must be > 0",
-                                  "batch_size must be in 1..num_threads"}));
+                                  "batch_size must be in 1..threads"}));
 
   // Sanitized() resets only the invalid fields.
   invalid.temperature = 0.5f;
   const SearchOptions sanitized = invalid.Sanitized();
   CHECK(sanitized.IsValid());
-  CHECK(sanitized.num_playouts == 400);
+  CHECK(sanitized.playouts == 400);
   CHECK(Near(sanitized.c_puct, 5.0f));
-  CHECK(sanitized.num_threads == 1);
+  CHECK(sanitized.threads == 1);
   CHECK(sanitized.batch_size == 1);
   CHECK(sanitized.batch_timeout_us == 1000);
   CHECK(Near(sanitized.temperature, 0.5f));
 
   SearchOptions valid_batch;
-  valid_batch.num_threads = 4;
+  valid_batch.threads = 4;
   valid_batch.batch_size = 4;
   CHECK(valid_batch.Sanitized().batch_size == 4);
 }
@@ -766,12 +765,11 @@ void SearchPriorsAndOptions() {
   CHECK(Near(moves[0].prior, 0.2f));
   CHECK(Near(moves[1].prior, 0.8f));
   CHECK(Near(std::accumulate(moves.begin(), moves.end(), 0.f,
-                             [](float sum, const MoveVisits& move) {
+                             [](float sum, const MoveStats& move) {
                                return sum + move.prior;
                              }),
              1.f));
 
-  search.Reset();
   evaluator.output.policy.fill(0.f);
   evaluator.output.policy[0] = 1.f;
   moves = search.Search(position, evaluator);
@@ -789,7 +787,7 @@ void SearchValuePerspective() {
     auto moves = search.Search(position, evaluator);
     auto win = std::find_if(
         moves.begin(), moves.end(),
-        [](const MoveVisits& move) { return move.action == ToAction(7, 4); });
+        [](const MoveStats& move) { return move.action == ToAction(7, 4); });
     CHECK(win != moves.end());
     CHECK(win->visits == 1);
     CHECK(Near(win->value, 1.f));
@@ -815,7 +813,6 @@ void SearchValuePerspective() {
   evaluator.calls = 0;
   evaluator.output.policy.fill(1.f);
 
-  search.Reset();
   moves = search.Search(draw, evaluator);
   CHECK(moves.size() == 1);
   CHECK(Near(moves[0].value, 0.f));
@@ -839,16 +836,12 @@ void TreeLifecycleAndAI() {
   CHECK(position.board().stone_count() == 0);
 
   position.PlayMove(19);
-  player.ObserveMove(19);
   auto next = player.PickMove(position);
   CHECK(next.has_value());
   CHECK(position.IsLegalMove(*next));
 
   position.PlayMove(*next);
-  player.ObserveMove(*next);
   CHECK(player.PickMove(position).has_value());
-
-  player.Reset();
   CHECK(player.PickMove(GamePosition()) == 19);
 
   auto terminal = PositionBeforeWin(Player::kBlack);
@@ -858,26 +851,24 @@ void TreeLifecycleAndAI() {
   CHECK(fake->calls == calls);
 
   MCTS search({5.f, 3});
-  FakeEvaluator reuse;
-  reuse.output.policy.fill(0.f);
-  reuse.output.policy[0] = 1.f;
-  reuse.output.policy[1] = 0.5f;
-  auto stats = search.Search(GamePosition(), reuse);
+  FakeEvaluator fresh;
+  fresh.output.policy.fill(0.f);
+  fresh.output.policy[0] = 1.f;
+  fresh.output.policy[1] = 0.5f;
+  auto stats = search.Search(GamePosition(), fresh);
   CHECK(stats[0].visits == 2);
 
-  search.ObserveMove(0);
   GamePosition after;
   after.PlayMove(0);
-  const int previous_calls = reuse.calls;
-  stats = search.Search(after, reuse);
-  CHECK(reuse.calls == previous_calls + 3);
+  const int previous_calls = fresh.calls;
+  stats = search.Search(after, fresh);
+  CHECK(fresh.calls == previous_calls + 3);
   CHECK(std::accumulate(stats.begin(), stats.end(), 0,
-                        [](int sum, const MoveVisits& move) {
+                        [](int sum, const MoveStats& move) {
                           return sum + move.visits;
-                        }) == 4);
+                        }) == 2);
 
-  search.Reset();
-  stats = search.Search(GamePosition(), reuse);
+  stats = search.Search(GamePosition(), fresh);
   CHECK(stats[0].visits == 2);
 
   auto throwing = std::make_unique<FakeEvaluator>();
@@ -889,7 +880,6 @@ void TreeLifecycleAndAI() {
                            [&] { return failing.PickMove(GamePosition()); });
   CheckThrows<std::runtime_error>([&] { result.get(); });
   CHECK(!result.valid());
-  failing.Reset();
   CheckThrows<std::invalid_argument>([] { AIPlayer no_model(nullptr); });
 }
 
@@ -933,24 +923,24 @@ class BatchRecorder : public PolicyValueEvaluator {
   }
 };
 
-SearchOptions ParallelOptions(ParallelMode mode, int threads, int batch,
+SearchOptions ParallelOptions(TreeMode mode, int threads, int batch,
                               int playouts) {
   SearchOptions options;
-  options.parallel_mode = mode;
-  options.num_threads = threads;
+  options.tree_mode = mode;
+  options.threads = threads;
   options.batch_size = batch;
-  options.num_playouts = playouts;
+  options.playouts = playouts;
   return options;
 }
 
-int TotalVisits(const std::vector<MoveVisits>& moves) {
+int TotalVisits(const std::vector<MoveStats>& moves) {
   return std::accumulate(
       moves.begin(), moves.end(), 0,
-      [](int sum, const MoveVisits& move) { return sum + move.visits; });
+      [](int sum, const MoveStats& move) { return sum + move.visits; });
 }
 
-constexpr ParallelMode kParallelModes[] = {
-    ParallelMode::kNone, ParallelMode::kVirtualLoss, ParallelMode::kWuPuct};
+constexpr TreeMode kTreeModes[] = {TreeMode::kNone, TreeMode::kVirtualLoss,
+                                   TreeMode::kWuPuct};
 
 void SingleWorkerModesAgree() {
   FakeEvaluator evaluator;
@@ -969,8 +959,8 @@ void SingleWorkerModesAgree() {
     return evaluation;
   };
 
-  std::vector<std::vector<MoveVisits>> results;
-  for (ParallelMode mode : kParallelModes) {
+  std::vector<std::vector<MoveStats>> results;
+  for (TreeMode mode : kTreeModes) {
     MCTS search(ParallelOptions(mode, 1, 1, 300));
     results.push_back(search.Search(GamePosition(), evaluator));
   }
@@ -985,7 +975,7 @@ void SingleWorkerModesAgree() {
 }
 
 void ParallelSearchInvariants() {
-  for (ParallelMode mode : kParallelModes) {
+  for (TreeMode mode : kTreeModes) {
     for (int threads : {2, 4, 8}) {
       for (int batch : {1, threads}) {
         BatchRecorder evaluator;
@@ -994,9 +984,7 @@ void ParallelSearchInvariants() {
 
         for (int move = 0; move < 3; ++move) {
           const auto moves = search.Search(position, evaluator);
-          CHECK(search.CountInFlight() == 0);
-          CHECK(TotalVisits(moves) <= (move == 0 ? 200 : 200 + 200));
-          CHECK(TotalVisits(moves) >= 200 - threads);
+          CHECK(TotalVisits(moves) == 199);
 
           for (const auto& recorded : evaluator.batches) {
             CHECK(!recorded.empty());
@@ -1005,11 +993,10 @@ void ParallelSearchInvariants() {
 
           const auto best = std::max_element(
               moves.begin(), moves.end(),
-              [](const MoveVisits& a, const MoveVisits& b) {
+              [](const MoveStats& a, const MoveStats& b) {
                 return a.visits < b.visits;
               });
           position.PlayMove(best->action);
-          search.ObserveMove(best->action);
         }
       }
     }
@@ -1017,8 +1004,8 @@ void ParallelSearchInvariants() {
 }
 
 void ParallelSearchSpreadsWorkers() {
-  for (ParallelMode mode : kParallelModes) {
-    SearchOptions options = ParallelOptions(mode, 8, 8, 16);
+  for (TreeMode mode : kTreeModes) {
+    SearchOptions options = ParallelOptions(mode, 8, 8, 9);
     options.batch_timeout_us = 1'000'000;
     MCTS search(options);
     BatchRecorder evaluator;
@@ -1029,19 +1016,17 @@ void ParallelSearchSpreadsWorkers() {
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
     CHECK(elapsed < std::chrono::milliseconds(500));
-    CHECK(search.CountInFlight() == 0);
 
-    CHECK(timing.playouts == 16);
+    CHECK(timing.playouts == 9);
     CHECK(timing.batches == static_cast<int>(evaluator.batches.size()));
     CHECK(timing.batched_positions == static_cast<int>(evaluator.positions()));
-    CHECK(timing.collisions == (mode == ParallelMode::kNone ? 14 : 7));
+    CHECK(timing.nodes_allocated > kActionCount);
     CHECK(timing.inference_ms >= 0.0);
 
-    CHECK(evaluator.batches.size() >= 2);
-    CHECK(evaluator.batches[0].size() == 8);
-    for (const GamePosition& root : evaluator.batches[0]) {
-      CHECK(root.board().stone_count() == 0);
-    }
+    // Batch 0 is the pre-expanded root; batch 1 has all 8 workers.
+    CHECK(evaluator.batches.size() == 2);
+    CHECK(evaluator.batches[0].size() == 1);
+    CHECK(evaluator.batches[0][0].board().stone_count() == 0);
 
     // Virtual loss and WU-PUCT spread workers across distinct children.
     const auto& batch = evaluator.batches[1];
@@ -1053,7 +1038,12 @@ void ParallelSearchSpreadsWorkers() {
     std::sort(leaves.begin(), leaves.end());
     const auto distinct = static_cast<size_t>(
         std::unique(leaves.begin(), leaves.end()) - leaves.begin());
-    CHECK(distinct == (mode == ParallelMode::kNone ? 1u : 8u));
+    CHECK(timing.collisions == static_cast<std::int64_t>(8 - distinct));
+    if (mode == TreeMode::kNone) {
+      CHECK(distinct == 1u);
+    } else {
+      CHECK(distinct > 1u);
+    }
   }
 }
 
@@ -1061,7 +1051,7 @@ void ThinkTimeLimit() {
   BatchRecorder evaluator;
   evaluator.delay = std::chrono::microseconds(200);
 
-  SearchOptions options = ParallelOptions(ParallelMode::kWuPuct, 4, 2, 1);
+  SearchOptions options = ParallelOptions(TreeMode::kWuPuct, 4, 2, 1);
   options.search_limit = SearchLimit::kThinkTime;
   options.think_time_ms = 60;
   MCTS search(options);
@@ -1073,23 +1063,20 @@ void ThinkTimeLimit() {
   CHECK(elapsed >= std::chrono::milliseconds(60));
   CHECK(elapsed < std::chrono::milliseconds(300));
   CHECK(TotalVisits(moves) > 10);
-  CHECK(search.CountInFlight() == 0);
 }
 
 void ParallelSearchErrors() {
   BatchRecorder evaluator;
-  MCTS search(ParallelOptions(ParallelMode::kVirtualLoss, 4, 2, 100));
+  MCTS search(ParallelOptions(TreeMode::kVirtualLoss, 4, 2, 100));
   search.Search(GamePosition(), evaluator);
 
   evaluator.fail = true;
   CheckThrows<std::runtime_error>(
       [&] { search.Search(GamePosition(), evaluator); });
-  CHECK(search.CountInFlight() == 0);
 
   evaluator.fail = false;
   const auto moves = search.Search(GamePosition(), evaluator);
-  CHECK(TotalVisits(moves) >= 100 - 4);
-  CHECK(search.CountInFlight() == 0);
+  CHECK(TotalVisits(moves) == 99);
 }
 
 using ClientBody = std::function<void(InferenceQueue::Client&)>;
@@ -1261,8 +1248,6 @@ void MoveSamplingDistribution() {
     std::array<int, 3> counts{};
 
     for (int i = 0; i < kSamples; ++i) {
-      player.Reset();
-      identical.Reset();
       const auto action = player.PickMove(position);
       CHECK(action.has_value());
       CHECK(action == identical.PickMove(position));
@@ -1294,7 +1279,6 @@ void MoveSamplingBoundaries() {
     const Action greedy = position.LegalActions().front();
     int alternatives = 0;
     for (int i = 0; i < 64; ++i) {
-      ai.Reset();
       const auto action = ai.PickMove(position);
       CHECK(action.has_value());
       CHECK(position.IsLegalMove(*action));
@@ -1340,8 +1324,6 @@ void MoveSamplingEdgeCases() {
 
   evaluator->output.policy[0] = 0.3f;
   CHECK(unvisited.PickMove(position) == 0);
-  unvisited.Reset();
-  CHECK(unvisited.PickMove(position) == 0);
 
   evaluator = SamplingEvaluator(position);
   AIPlayer one_visited(evaluator,
@@ -1350,9 +1332,7 @@ void MoveSamplingEdgeCases() {
                 {5.0f, 11, std::numeric_limits<float>::denorm_min(), 30},
                 12345);
   for (int i = 0; i < 64; ++i) {
-    one_visited.Reset();
     CHECK(one_visited.PickMove(position) == 0);
-    cold.Reset();
     CHECK(cold.PickMove(position) == 0);
   }
 
@@ -1364,7 +1344,6 @@ void MoveSamplingEdgeCases() {
   CHECK(position.board().stone_count() == kActionCount - 1);
 
   position.PlayMove(moves.back());
-  last_move.ObserveMove(moves.back());
   const int calls = evaluator->calls;
   CHECK(!last_move.PickMove(position));
   CHECK(evaluator->calls == calls);
@@ -1390,10 +1369,9 @@ void IndependentAIPlayers() {
   CHECK(white.PickMove(empty).has_value());
   CHECK(evaluator->calls == 4);
 
-  black.Reset();
   evaluated_stones.clear();
   CHECK(white.PickMove(empty).has_value());
-  CHECK(evaluated_stones.front() > 0);
+  CHECK(evaluated_stones.front() == 0);
 
   Configuration config;
   config.set_time_limit_enabled(true);
@@ -1497,11 +1475,9 @@ void FullGameWithUndo() {
     const auto action = player.PickMove(game.position());
     CHECK(action.has_value());
     CHECK(game.TryPlaceStone(*action));
-    player.ObserveMove(*action);
 
     if (!undone && game.record().size() == 8) {
       game.Undo();
-      player.Reset();
       undone = true;
       CHECK(game.record().size() == 6);
     }

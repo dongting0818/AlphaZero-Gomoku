@@ -112,14 +112,14 @@ def parse_arguments():
         type=parse_int_list,
         default=[1, 2, 4, 8, 16],
         metavar="LIST",
-        help="num_threads values (default: 1,2,4,8,16)",
+        help="threads values (default: 1,2,4,8,16)",
     )
     parser.add_argument(
         "--batch-sizes",
         default="max",
         metavar="LIST",
-        help="batch_size values, or 'max' for batch_size = num_threads; "
-        "values above num_threads are skipped (default: max)",
+        help="batch_size values, or 'max' for batch_size = threads; "
+        "values above threads are skipped (default: max)",
     )
     parser.add_argument(
         "--modes",
@@ -212,10 +212,10 @@ def plan_settings(arguments):
 
 def player_options(arguments, mode, threads, batch_size):
     options = {
-        "num_playouts": arguments.playouts,
+        "playouts": arguments.playouts,
         "search_limit": "playouts",
-        "parallel_mode": mode,
-        "num_threads": threads,
+        "tree_mode": mode,
+        "threads": threads,
         "batch_size": batch_size,
     }
     if arguments.think_time_ms is not None:

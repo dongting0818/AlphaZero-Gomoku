@@ -38,13 +38,7 @@ Match::Match(const Configuration& config, Game::Mode mode,
              std::shared_ptr<PolicyValueEvaluator> evaluator)
     : Match(config, mode, DefaultSeats(mode), std::move(evaluator)) {}
 
-bool Match::Play(Action action) {
-  if (!game_.TryPlaceStone(action)) return false;
-  for (auto& player : players_) {
-    if (player) player->ObserveMove(action);
-  }
-  return true;
-}
+bool Match::Play(Action action) { return game_.TryPlaceStone(action); }
 
 std::optional<Action> Match::Think(SearchTiming* timing) {
   assert(IsAITurn());
@@ -66,20 +60,4 @@ bool Match::IsAITurn() const {
 
 std::optional<AIPlayerId> Match::seat(Player color) const {
   return seats_[Index(color)];
-}
-
-void Match::Undo() {
-  game_.Undo();
-  ResetAIs();
-}
-
-void Match::Restart() {
-  game_.Start();
-  ResetAIs();
-}
-
-void Match::ResetAIs() {
-  for (auto& player : players_) {
-    if (player) player->Reset();
-  }
 }

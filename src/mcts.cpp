@@ -2,10 +2,13 @@
 
 #include <omp.h>
 
-#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -15,17 +18,16 @@
 #include <vector>
 
 #include "inference_queue.h"
+#include "node_pool.h"
 #include "omp_sync.h"
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
 constexpr Action kNoAction = -1;
+constexpr std::size_t kCacheLineSize = 64;
+constexpr std::int64_t kValueScale = 1'000'000;
 
 // Scoped timer that accumulates elapsed milliseconds into a SearchTiming field.
 class PhaseTimer {
@@ -48,461 +50,457 @@ class PhaseTimer {
   Clock::time_point start_;
 };
 
-// Validation rule pairing a predicate, error message, and default resetter.
-struct OptionRule {
-  bool (*holds)(const SearchOptions&);
-  const char* message;
-  void (*reset)(SearchOptions&);
+enum class ExpandState : std::uint8_t {
+  kUnexpanded = 0,
+  kExpanding = 1,
+  kExpanded = 2,
 };
 
-template <auto Field>
-void ResetField(SearchOptions& options) {
-  options.*Field = SearchOptions{}.*Field;
+// Lock-free shared-tree MCTS node using std::atomic statistics and a CAS-gated
+// expansion state. Cache-line aligned to avoid false sharing between siblings.
+struct alignas(kCacheLineSize) TreeNode {
+  TreeNode* parent = nullptr;
+  TreeNode* children = nullptr;
+  std::atomic<std::int64_t> scaled_value_sum{0};
+
+  Action action = kNoAction;
+  float prior = 0.0f;
+  std::atomic<int> visits{0};
+  std::atomic<int> pending_visits{0};
+  int child_count = 0;
+  std::atomic<ExpandState> expand_state{ExpandState::kUnexpanded};
+
+  // Initializes node fields when reusing a pooled slot across searches.
+  void Reset(TreeNode* parent_node, Action move, float move_prior) {
+    parent = parent_node;
+    children = nullptr;
+    scaled_value_sum.store(0, std::memory_order_relaxed);
+    action = move;
+    prior = move_prior;
+    visits.store(0, std::memory_order_relaxed);
+    pending_visits.store(0, std::memory_order_relaxed);
+    child_count = 0;
+    expand_state.store(ExpandState::kUnexpanded, std::memory_order_relaxed);
+  }
+
+  float MeanValue() const {
+    const int visit_count = visits.load(std::memory_order_relaxed);
+    if (visit_count == 0) return 0.0f;
+
+    const std::int64_t sum = scaled_value_sum.load(std::memory_order_relaxed);
+    return static_cast<float>(static_cast<double>(sum) /
+                              (static_cast<double>(kValueScale) * visit_count));
+  }
+};
+
+static_assert(sizeof(TreeNode) == kCacheLineSize,
+              "TreeNode should fit within a single cache line");
+
+// Returns effective visit count used in the PUCT exploration term.
+float ExplorationCount(int visits, int pending, const SearchOptions& options) {
+  switch (options.tree_mode) {
+    case TreeMode::kVirtualLoss:
+      return static_cast<float>(visits) +
+             options.virtual_loss * static_cast<float>(pending);
+    case TreeMode::kWuPuct:
+      return static_cast<float>(visits + pending);
+    case TreeMode::kNone:
+      break;
+  }
+
+  return static_cast<float>(visits);
 }
 
-const OptionRule kOptionRules[] = {
-    {
-        [](const SearchOptions& o) { return o.num_playouts > 0; },
-        "num_playouts must be > 0",
-        ResetField<&SearchOptions::num_playouts>,
-    },
-    {
-        [](const SearchOptions& o) { return o.think_time_ms > 0; },
-        "think_time_ms must be > 0",
-        ResetField<&SearchOptions::think_time_ms>,
-    },
-    {
-        [](const SearchOptions& o) {
-          return std::isfinite(o.c_puct) && o.c_puct > 0.0f;
-        },
-        "c_puct must be > 0",
-        ResetField<&SearchOptions::c_puct>,
-    },
-    {
-        [](const SearchOptions& o) {
-          return std::isfinite(o.temperature) && o.temperature >= 0.0f;
-        },
-        "temperature must be >= 0",
-        ResetField<&SearchOptions::temperature>,
-    },
-    {
-        [](const SearchOptions& o) {
-          return o.num_sampling_moves >= 0 &&
-                 o.num_sampling_moves <= kActionCount;
-        },
-        "num_sampling_moves must be in 0..225",
-        ResetField<&SearchOptions::num_sampling_moves>,
-    },
-    {
-        [](const SearchOptions& o) {
-          return std::isfinite(o.virtual_loss) && o.virtual_loss > 0.0f;
-        },
-        "virtual_loss must be > 0",
-        ResetField<&SearchOptions::virtual_loss>,
-    },
-    {
-        [](const SearchOptions& o) {
-          return o.num_threads > 0 &&
-                 o.num_threads <= SearchOptions::kMaxThreads;
-        },
-        "num_threads must be in 1..64",
-        ResetField<&SearchOptions::num_threads>,
-    },
-    {
-        [](const SearchOptions& o) { return o.batch_timeout_us > 0; },
-        "batch_timeout_us must be > 0",
-        ResetField<&SearchOptions::batch_timeout_us>,
-    },
-    {
-        [](const SearchOptions& o) {
-          return o.batch_size > 0 && o.batch_size <= o.num_threads;
-        },
-        "batch_size must be in 1..num_threads",
-        ResetField<&SearchOptions::batch_size>,
-    },
-};
+// Returns effective mean value used in the PUCT exploitation term.
+float ExploitationValue(int visits, std::int64_t scaled_sum, int pending,
+                        const SearchOptions& options) {
+  const double value_sum =
+      static_cast<double>(scaled_sum) / static_cast<double>(kValueScale);
 
-static_assert(kActionCount == 225 && SearchOptions::kMaxThreads == 64,
-              "Update the option rule messages");
+  if (options.tree_mode == TreeMode::kVirtualLoss) {
+    const double loss =
+        static_cast<double>(options.virtual_loss) * static_cast<double>(pending);
+    const double denom = static_cast<double>(visits) + loss;
+    return denom > 0.0 ? static_cast<float>((value_sum - loss) / denom) : 0.0f;
+  }
+
+  return visits > 0 ? static_cast<float>(value_sum / visits) : 0.0f;
+}
+
+// Picks the child with the highest PUCT score (Q + U) under the active mode.
+TreeNode* BestChild(TreeNode& node, float parent_count,
+                    const SearchOptions& options) {
+  assert(node.child_count > 0);
+
+  TreeNode* best_child = &node.children[0];
+  float best_puct = -std::numeric_limits<float>::infinity();
+  const float exploration_factor = options.c_puct * std::sqrt(parent_count);
+
+  for (int i = 0; i < node.child_count; ++i) {
+    TreeNode& child = node.children[i];
+    const int visits = child.visits.load(std::memory_order_relaxed);
+    const int pending = child.pending_visits.load(std::memory_order_relaxed);
+    const std::int64_t scaled_sum =
+        child.scaled_value_sum.load(std::memory_order_relaxed);
+
+    const float u_value =
+        exploration_factor * child.prior /
+        (1.0f + ExplorationCount(visits, pending, options));
+    const float puct =
+        ExploitationValue(visits, scaled_sum, pending, options) + u_value;
+
+    if (puct > best_puct) {
+      best_puct = puct;
+      best_child = &child;
+    }
+  }
+
+  return best_child;
+}
+
+// Allocates child nodes from `pool` with normalized policy priors.
+TreeNode* BuildChildren(TreeNode* parent, const Action* actions, int count,
+                        const Evaluation& evaluation,
+                        NodePool<TreeNode>& pool) {
+  if (count == 0) return nullptr;
+
+  double policy_sum = 0.0;
+  for (int i = 0; i < count; ++i) {
+    policy_sum += evaluation.policy[actions[i]];
+  }
+
+  const float uniform_prior = 1.0f / static_cast<float>(count);
+  TreeNode* children = pool.AllocateArray(static_cast<std::size_t>(count));
+
+  for (int i = 0; i < count; ++i) {
+    const float prior =
+        (policy_sum > 0.0)
+            ? static_cast<float>(evaluation.policy[actions[i]] / policy_sum)
+            : uniform_prior;
+    children[i].Reset(parent, actions[i], prior);
+  }
+
+  return children;
+}
+
+// Traverses from `root` to a leaf, atomically marking pending visits on `path`.
+TreeNode* Selection(TreeNode* root, GamePosition& sim,
+                    const SearchOptions& options,
+                    std::vector<TreeNode*>& path) {
+  TreeNode* node = root;
+  int node_pending =
+      node->pending_visits.fetch_add(1, std::memory_order_relaxed);
+  path.push_back(node);
+
+  while (node->expand_state.load(std::memory_order_acquire) ==
+         ExpandState::kExpanded) {
+    if (node->child_count == 0) break;
+
+    const int visits = node->visits.load(std::memory_order_relaxed);
+    const float parent_count = ExplorationCount(visits, node_pending, options);
+
+    TreeNode* child = BestChild(*node, parent_count, options);
+    node_pending =
+        child->pending_visits.fetch_add(1, std::memory_order_relaxed);
+
+    sim.PlayMove(child->action);
+    node = child;
+    path.push_back(node);
+  }
+
+  return node;
+}
+
+// Claims expansion via CAS before allocating from the thread-local pool so
+// colliding threads skip both move generation and pool allocation.
+void Expansion(TreeNode* leaf, const GamePosition& sim,
+               const Evaluation& evaluation, NodePool<TreeNode>& pool,
+               SearchTiming& local_timing, SearchTiming* timer_ptr) {
+  ExpandState expected = ExpandState::kUnexpanded;
+  if (!leaf->expand_state.compare_exchange_strong(
+          expected, ExpandState::kExpanding, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    ++local_timing.collisions;
+    return;
+  }
+
+  PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
+  std::array<Action, kActionCount> actions{};
+  const int count = sim.FillLegalActions(actions);
+  leaf->children = BuildChildren(leaf, actions.data(), count, evaluation, pool);
+  leaf->child_count = count;
+  leaf->expand_state.store(ExpandState::kExpanded, std::memory_order_release);
+  local_timing.nodes_allocated += count;
+}
+
+// Atomically propagates `leaf_value` back along `path` and clears pending
+// visits.
+void Backpropagation(const std::vector<TreeNode*>& path, float leaf_value) {
+  float value = -leaf_value;
+
+  for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    TreeNode& current = **it;
+    const auto scaled = static_cast<std::int64_t>(
+        std::llround(static_cast<double>(value) * kValueScale));
+
+    current.pending_visits.fetch_sub(1, std::memory_order_relaxed);
+    current.scaled_value_sum.fetch_add(scaled, std::memory_order_relaxed);
+    current.visits.fetch_add(1, std::memory_order_relaxed);
+
+    value = -value;
+  }
+}
+
+// Executes one full MCTS playout on the lock-free pooled tree.
+void RunPlayout(TreeNode& root, const GamePosition& position,
+                const SearchOptions& options, InferenceQueue::Client& queue,
+                std::vector<TreeNode*>& path, NodePool<TreeNode>& pool,
+                SearchTiming& local_timing, SearchTiming* timer_ptr) {
+  GamePosition sim = position;
+  path.clear();
+
+  TreeNode* leaf = nullptr;
+
+  // 1. Selection
+  {
+    PhaseTimer timer(timer_ptr, &SearchTiming::selection_ms);
+    leaf = Selection(&root, sim, options, path);
+  }
+
+  // 2. Evaluation & 3. Expansion
+  float leaf_value = 0.0f;
+  if (sim.is_terminal()) {
+    if (sim.winner().has_value()) {
+      leaf_value = (*sim.winner() == sim.current_player()) ? 1.0f : -1.0f;
+    }
+  } else {
+    Evaluation evaluation;
+    {
+      PhaseTimer timer(timer_ptr, &SearchTiming::evaluation_ms);
+      evaluation = queue.Evaluate(sim);
+    }
+    leaf_value = evaluation.value;
+
+    Expansion(leaf, sim, evaluation, pool, local_timing, timer_ptr);
+  }
+
+  // 4. Backpropagation
+  {
+    PhaseTimer timer(timer_ptr, &SearchTiming::backup_ms);
+    Backpropagation(path, leaf_value);
+  }
+
+  ++local_timing.playouts;
+}
+
+#ifndef NDEBUG
+int CountPending(const TreeNode& node) {
+  int total = node.pending_visits.load(std::memory_order_relaxed);
+  if (node.expand_state.load(std::memory_order_acquire) ==
+      ExpandState::kExpanded) {
+    for (int i = 0; i < node.child_count; ++i) {
+      total += CountPending(node.children[i]);
+    }
+  }
+  return total;
+}
+#endif
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// SearchOptions
-// ---------------------------------------------------------------------------
-
-std::vector<std::string> SearchOptions::Validate() const {
-  std::vector<std::string> violations;
-  for (const OptionRule& rule : kOptionRules) {
-    if (!rule.holds(*this)) violations.emplace_back(rule.message);
-  }
-  return violations;
-}
-
-SearchOptions SearchOptions::Sanitized() const {
-  SearchOptions options = *this;
-  for (const OptionRule& rule : kOptionRules) {
-    if (!rule.holds(options)) rule.reset(options);
-  }
-  assert(options.IsValid());
-  return options;
-}
-
-// ---------------------------------------------------------------------------
-// MCTS::TreeNode
-// ---------------------------------------------------------------------------
-
-// A node in the MCTS search tree. Each node's lock guards its children list
-// and the statistics of its outgoing child edges.
-struct MCTS::TreeNode {
-  TreeNode* parent = nullptr;
-  Action action = kNoAction;
-  float prior = 0.0f;
-
-  int visits = 0;
-  float value_sum = 0.0f;
-  int in_flight = 0;
-
-  OmpNodeLock lock;
-  std::vector<TreeNode> children;
-
-  TreeNode(TreeNode* parent, Action action, float prior)
-      : parent(parent), action(action), prior(prior) {}
-
-  OmpNodeLock& stats_lock() { return parent ? parent->lock : lock; }
-
-  float MeanValue() const {
-    return visits > 0 ? value_sum / static_cast<float>(visits) : 0.0f;
-  }
+// Owns per-thread node pools reused across MCTS::Search() calls.
+struct MCTS::PoolCache {
+  std::vector<NodePool<TreeNode>> pools;
 };
 
-// ---------------------------------------------------------------------------
-// MCTS::Worker
-// ---------------------------------------------------------------------------
-
-// Executes playouts on the shared search tree for a single worker thread.
-class MCTS::Worker {
- public:
-  Worker(const SearchOptions& options, TreeNode& root,
-         const GamePosition& position)
-      : options_(options), root_(root), position_(position) {}
-
-  // Runs one simulation: select, evaluate, expand, and back up.
-  void Playout(InferenceQueue::Client& queue) {
-    GamePosition position = position_;
-    TreeNode* leaf = SelectLeaf(position);
-
-    float leaf_value = 0.0f;
-    if (position.is_terminal()) {
-      if (position.winner().has_value()) {
-        leaf_value =
-            (*position.winner() == position.current_player()) ? 1.0f : -1.0f;
-      }
-    } else {
-      Evaluation evaluation;
-      {
-        PhaseTimer timer(&timing_, &SearchTiming::evaluation_ms);
-        evaluation = queue.Evaluate(position);
-      }
-      leaf_value = evaluation.value;
-
-      Expand(*leaf, position, evaluation);
-    }
-
-    Backup(leaf_value);
-    ++timing_.playouts;
-  }
-
-  const SearchTiming& timing() const { return timing_; }
-
- private:
-  // Traverses the tree from the root to a leaf node using PUCT selection.
-  TreeNode* SelectLeaf(GamePosition& position) {
-    PhaseTimer timer(&timing_, &SearchTiming::selection_ms);
-    path_.clear();
-
-    TreeNode* node = &root_;
-    float parent_count = 0.0f;
-    {
-      OmpLockGuard guard(node->lock);
-      parent_count = ExplorationCount(*node);
-      ++node->in_flight;
-    }
-    path_.push_back(node);
-
-    while (true) {
-      TreeNode* child = nullptr;
-      {
-        OmpLockGuard guard(node->lock);
-        if (node->children.empty()) break;
-
-        child = SelectChild(*node, parent_count);
-        parent_count = ExplorationCount(*child);
-        ++child->in_flight;
-      }
-
-      position.PlayMove(child->action);
-      node = child;
-      path_.push_back(node);
-    }
-
-    return node;
-  }
-
-  // Expands `leaf` with legal moves and normalized policy priors.
-  void Expand(TreeNode& leaf, const GamePosition& position,
-              const Evaluation& evaluation) {
-    PhaseTimer timer(&timing_, &SearchTiming::expansion_ms);
-
-    const std::vector<Action> legal_actions = position.LegalActions();
-    double policy_sum = 0.0;
-    for (Action action : legal_actions) {
-      policy_sum += evaluation.policy[action];
-    }
-
-    const float uniform_prior = 1.0f / static_cast<float>(legal_actions.size());
-    std::vector<TreeNode> children;
-    children.reserve(legal_actions.size());
-    for (Action action : legal_actions) {
-      const float prior =
-          (policy_sum > 0.0)
-              ? static_cast<float>(evaluation.policy[action] / policy_sum)
-              : uniform_prior;
-      children.emplace_back(&leaf, action, prior);
-    }
-
-    OmpLockGuard guard(leaf.lock);
-    if (leaf.children.empty()) {
-      leaf.children = std::move(children);
-    } else {
-      ++timing_.collisions;
-    }
-  }
-
-  // Propagates `leaf_value` back along the selected path to the root.
-  void Backup(float leaf_value) {
-    PhaseTimer timer(&timing_, &SearchTiming::backup_ms);
-
-    float value = -leaf_value;
-    for (auto it = path_.rbegin(); it != path_.rend(); ++it) {
-      TreeNode& node = **it;
-      {
-        OmpLockGuard guard(node.stats_lock());
-        --node.in_flight;
-        ++node.visits;
-        node.value_sum += value;
-      }
-      value = -value;
-    }
-  }
-
-  // Returns the visit count adjusted for the active parallel exploration mode.
-  float ExplorationCount(const TreeNode& node) const {
-    switch (options_.parallel_mode) {
-      case ParallelMode::kVirtualLoss:
-        return static_cast<float>(node.visits) +
-               options_.virtual_loss * static_cast<float>(node.in_flight);
-      case ParallelMode::kWuPuct:
-        return static_cast<float>(node.visits + node.in_flight);
-      case ParallelMode::kNone:
-        break;
-    }
-    return static_cast<float>(node.visits);
-  }
-
-  // Returns the mean value adjusted for virtual loss when enabled.
-  float ExploitationValue(const TreeNode& node) const {
-    if (options_.parallel_mode != ParallelMode::kVirtualLoss) {
-      return node.MeanValue();
-    }
-
-    const float loss =
-        options_.virtual_loss * static_cast<float>(node.in_flight);
-    const float visits = static_cast<float>(node.visits) + loss;
-    return visits > 0.0f ? (node.value_sum - loss) / visits : 0.0f;
-  }
-
-  // Selects the child with the highest PUCT score (Q + U).
-  TreeNode* SelectChild(TreeNode& node, float parent_count) const {
-    TreeNode* best_child = nullptr;
-    float best_score = -std::numeric_limits<float>::infinity();
-    const float exploration_factor = options_.c_puct * std::sqrt(parent_count);
-
-    for (TreeNode& child : node.children) {
-      const float u_value = exploration_factor * child.prior /
-                            (1.0f + ExplorationCount(child));
-      const float score = ExploitationValue(child) + u_value;
-      if (score > best_score) {
-        best_score = score;
-        best_child = &child;
-      }
-    }
-    return best_child;
-  }
-
-  const SearchOptions& options_;
-  TreeNode& root_;
-  const GamePosition& position_;
-  SearchTiming timing_;
-  std::vector<TreeNode*> path_;
-};
-
-// ---------------------------------------------------------------------------
-// MCTS
-// ---------------------------------------------------------------------------
-
-MCTS::MCTS(SearchOptions options) : options_(options) {
+MCTS::MCTS(SearchOptions options)
+    : options_(options), pool_cache_(std::make_unique<PoolCache>()) {
   if (!options_.IsValid()) {
     throw std::invalid_argument(
         "Search requires valid search and move sampling options");
   }
-  Reset();
 }
 
 MCTS::~MCTS() = default;
 
-std::vector<MoveVisits> MCTS::Search(const GamePosition& position,
-                                     PolicyValueEvaluator& evaluator,
-                                     SearchTiming* timing) {
+std::vector<MoveStats> MCTS::Search(const GamePosition& position,
+                                    PolicyValueEvaluator& evaluator,
+                                    SearchTiming* timing) {
   if (timing) *timing = {};
   if (position.is_terminal()) return {};
 
-  const int num_workers = options_.num_threads;
-  InferenceQueue queue(evaluator, options_.batch_size,
-                       std::chrono::microseconds(options_.batch_timeout_us));
+  const int num_workers = options_.threads;
 
-  std::vector<Worker> workers;
-  std::vector<InferenceQueue::Client> clients;
-  workers.reserve(num_workers);
-  clients.reserve(num_workers);
+  // Reuse per-thread pools across searches, rewinding cursors before each move.
+  auto& pools = pool_cache_->pools;
+  if (pools.size() < static_cast<std::size_t>(num_workers)) {
+    pools.resize(static_cast<std::size_t>(num_workers));
+  }
   for (int i = 0; i < num_workers; ++i) {
-    workers.emplace_back(options_, *root_, position);
-    clients.push_back(queue.Connect());
+    pools[static_cast<std::size_t>(i)].Reset();
   }
 
-  // Shared playout budget across all worker threads.
-  int dispatched = 0;
-  int stop = 0;
+  // Pre-evaluate and expand the root before starting parallel playouts so
+  // workers fan out immediately without an initial root collision.
+  TreeNode root;
+  std::int64_t root_nodes = 1;
   const Clock::time_point deadline =
       Clock::now() + std::chrono::milliseconds(options_.think_time_ms);
 
-  const auto claim_playout = [&] {
-    int stopped;
-#pragma omp atomic read
-    stopped = stop;
-    if (stopped) return false;
+  {
+    const auto eval_start = Clock::now();
+    const Evaluation root_eval = evaluator.Evaluate(position);
+    const double eval_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - eval_start)
+            .count();
 
-    if (options_.search_limit == SearchLimit::kThinkTime) {
-      return Clock::now() < deadline;
+    if (timing) {
+      timing->evaluation_ms += eval_ms;
+      timing->inference_ms += eval_ms;
+      ++timing->batches;
+      ++timing->batched_positions;
     }
 
-    int ticket;
-#pragma omp atomic capture
-    ticket = dispatched++;
-    return ticket < options_.num_playouts;
-  };
+    {
+      PhaseTimer timer(timing, &SearchTiming::expansion_ms);
+      std::array<Action, kActionCount> actions{};
+      const int count = position.FillLegalActions(actions);
+      root.children =
+          BuildChildren(&root, actions.data(), count, root_eval, pools[0]);
+      root.child_count = count;
+      root.expand_state.store(ExpandState::kExpanded,
+                              std::memory_order_release);
+      root_nodes += count;
+    }
 
-  // Run one team: thread 0 batches inference for the workers on the other
-  // threads. Exceptions must not leave the parallel region, so each worker
-  // records the first evaluator error, if any.
-  const int team = num_workers + 1;
-  int team_size = 0;
-  OmpLock error_lock;
-  std::exception_ptr first_error;
-  TeamSync sync;
+    const auto scaled = static_cast<std::int64_t>(
+        std::llround(static_cast<double>(-root_eval.value) * kValueScale));
+    root.scaled_value_sum.store(scaled, std::memory_order_relaxed);
+    root.visits.store(1, std::memory_order_relaxed);
 
-  sync.Fork();
+    if (timing) {
+      ++timing->playouts;
+      timing->nodes_allocated += root_nodes;
+    }
+  }
+
+  const int remaining_playouts = options_.playouts - 1;
+  const bool need_parallel =
+      (options_.search_limit == SearchLimit::kThinkTime)
+          ? (Clock::now() < deadline)
+          : (remaining_playouts > 0);
+
+  if (need_parallel) {
+    InferenceQueue queue(evaluator, options_.batch_size,
+                         std::chrono::microseconds(options_.batch_timeout_us));
+
+    std::vector<InferenceQueue::Client> clients;
+    clients.reserve(static_cast<std::size_t>(num_workers));
+    for (int i = 0; i < num_workers; ++i) {
+      clients.push_back(queue.Connect());
+    }
+
+    std::atomic<int> dispatched{0};
+    std::atomic<bool> stop{false};
+
+    const auto claim_playout = [&] {
+      if (stop.load(std::memory_order_relaxed)) return false;
+
+      if (options_.search_limit == SearchLimit::kThinkTime) {
+        return Clock::now() < deadline;
+      }
+
+      return dispatched.fetch_add(1, std::memory_order_relaxed) <
+             remaining_playouts;
+    };
+
+    // Thread 0 batches inference for workers on threads 1..num_workers.
+    const int team = num_workers + 1;
+    int team_size = 0;
+    OmpLock error_lock;
+    std::exception_ptr first_error;
+    std::vector<SearchTiming> worker_timings(
+        static_cast<std::size_t>(num_workers));
+
+    TeamSync sync;
+    sync.Fork();
 #pragma omp parallel num_threads(team)
-  {
-    sync.Enter();
-    const int thread = omp_get_thread_num();
-    const bool complete = omp_get_num_threads() == team;
-    if (thread == 0) team_size = omp_get_num_threads();
+    {
+      sync.Enter();
 
-    if (complete && thread == 0) {
-      queue.Run();
-    } else if (complete) {
-      // Leaving this block disconnects the worker from the queue.
-      InferenceQueue::Client client = std::move(clients[thread - 1]);
-      Worker& worker = workers[thread - 1];
-      try {
-        while (claim_playout()) worker.Playout(client);
-      } catch (...) {
-        {
-          OmpLockGuard guard(error_lock);
-          if (!first_error) first_error = std::current_exception();
+      const int thread = omp_get_thread_num();
+      const bool complete = omp_get_num_threads() == team;
+      if (thread == 0) team_size = omp_get_num_threads();
+
+      if (complete && thread == 0) {
+        queue.Run();
+      } else if (complete) {
+        const int worker_id = thread - 1;
+        // Leaving this block disconnects the worker from the queue.
+        InferenceQueue::Client client =
+            std::move(clients[static_cast<std::size_t>(worker_id)]);
+        NodePool<TreeNode>& pool = pools[static_cast<std::size_t>(worker_id)];
+
+        // Accumulate timing on the thread stack to avoid false sharing.
+        SearchTiming local_timing{};
+        SearchTiming* timer_ptr = timing ? &local_timing : nullptr;
+
+        std::vector<TreeNode*> path;
+        path.reserve(kActionCount);
+
+        try {
+          while (claim_playout()) {
+            RunPlayout(root, position, options_, client, path, pool,
+                       local_timing, timer_ptr);
+          }
+        } catch (...) {
+          {
+            OmpLockGuard guard(error_lock);
+            if (!first_error) first_error = std::current_exception();
+          }
+          stop.store(true, std::memory_order_relaxed);
         }
 
-#pragma omp atomic write
-        stop = 1;
+        worker_timings[static_cast<std::size_t>(worker_id)] = local_timing;
       }
+
+      sync.Leave();
     }
-    sync.Leave();
-  }
-  sync.Join();
+    sync.Join();
 
-  if (team_size != team) {
-    throw std::runtime_error("OpenMP provided " + std::to_string(team_size) +
-                             " of the " + std::to_string(team) +
-                             " threads the search requires");
-  }
+    if (team_size != team) {
+      throw std::runtime_error("OpenMP provided " + std::to_string(team_size) +
+                               " of the " + std::to_string(team) +
+                               " threads the search requires");
+    }
 
-  if (first_error) {
-    Reset();
-    std::rethrow_exception(first_error);
-  }
-  assert(CountInFlight() == 0);
+    if (first_error) {
+      std::rethrow_exception(first_error);
+    }
 
-  if (timing) {
-    for (const Worker& worker : workers) *timing += worker.timing();
-    const InferenceQueue::Stats stats = queue.stats();
-    timing->inference_ms = stats.inference_ms;
-    timing->batches = stats.batches;
-    timing->batched_positions = stats.batched_positions;
-  }
+    assert(CountPending(root) == 0);
 
-  std::vector<MoveVisits> move_stats;
-  move_stats.reserve(root_->children.size());
-  for (const TreeNode& child : root_->children) {
-    move_stats.push_back(
-        {child.action, child.visits, child.prior, child.MeanValue()});
-  }
-  return move_stats;
-}
-
-void MCTS::ObserveMove(Action action) {
-  assert(IsValidAction(action));
-  const auto it = std::find_if(
-      root_->children.begin(), root_->children.end(),
-      [action](const TreeNode& child) { return child.action == action; });
-  if (it == root_->children.end()) {
-    Reset();
-    return;
-  }
-
-  auto next_root = std::make_unique<TreeNode>(std::move(*it));
-  next_root->parent = nullptr;
-  for (TreeNode& child : next_root->children) {
-    child.parent = next_root.get();
-  }
-  root_ = std::move(next_root);
-}
-
-void MCTS::Reset() {
-  root_ = std::make_unique<TreeNode>(nullptr, kNoAction, 1.0f);
-}
-
-int MCTS::CountInFlight() const {
-  int total = 0;
-  std::vector<const TreeNode*> stack = {root_.get()};
-
-  while (!stack.empty()) {
-    const TreeNode* node = stack.back();
-    stack.pop_back();
-    total += node->in_flight;
-    for (const TreeNode& child : node->children) {
-      stack.push_back(&child);
+    if (timing) {
+      for (const SearchTiming& t : worker_timings) {
+        *timing += t;
+      }
+      const InferenceQueue::Stats stats = queue.stats();
+      timing->inference_ms += stats.inference_ms;
+      timing->batches += stats.batches;
+      timing->batched_positions += stats.batched_positions;
     }
   }
-  return total;
+
+  // Collect visit counts, priors, and values for all root candidate moves.
+  std::vector<MoveStats> stats;
+  stats.reserve(static_cast<std::size_t>(root.child_count));
+
+  for (int i = 0; i < root.child_count; ++i) {
+    const TreeNode& child = root.children[i];
+    stats.push_back({child.action,
+                     child.visits.load(std::memory_order_relaxed),
+                     child.prior, child.MeanValue()});
+  }
+
+  return stats;
 }

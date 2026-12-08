@@ -29,6 +29,7 @@ class GamePosition {
 
   bool IsLegalMove(Action action) const;
   std::vector<Action> LegalActions() const;
+  int FillLegalActions(std::array<Action, kActionCount>& out) const;
   std::optional<Player> winner() const;
 
   const Board& board() const { return board_; }

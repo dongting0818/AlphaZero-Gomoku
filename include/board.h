@@ -45,6 +45,7 @@ class Board {
   Cell GetCell(Action action) const;
   bool IsLegalMove(Action action) const;
   std::vector<Action> LegalActions() const;
+  int FillLegalActions(std::array<Action, kActionCount>& out) const;
   int stone_count() const { return stone_count_; }
 
   // Returns true if `player` has five or more in a row through `action`.

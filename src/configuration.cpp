@@ -25,15 +25,15 @@ constexpr std::string_view ConfigPrefix(AIPlayerId player) {
 // Visits each SearchOptions field with its config key name.
 template <typename Visitor>
 void ForEachSearchOption(Visitor&& visit) {
-  visit("num_playouts", &SearchOptions::num_playouts);
+  visit("playouts", &SearchOptions::playouts);
   visit("c_puct", &SearchOptions::c_puct);
   visit("temperature", &SearchOptions::temperature);
   visit("num_sampling_moves", &SearchOptions::num_sampling_moves);
   visit("search_limit", &SearchOptions::search_limit);
   visit("think_time_ms", &SearchOptions::think_time_ms);
-  visit("parallel_mode", &SearchOptions::parallel_mode);
+  visit("tree_mode", &SearchOptions::tree_mode);
   visit("virtual_loss", &SearchOptions::virtual_loss);
-  visit("num_threads", &SearchOptions::num_threads);
+  visit("threads", &SearchOptions::threads);
   visit("batch_size", &SearchOptions::batch_size);
   visit("batch_timeout_us", &SearchOptions::batch_timeout_us);
 }
@@ -51,9 +51,8 @@ std::optional<SearchLimit> ParseValue(const std::string& text, SearchLimit*) {
   return ParseEnum<SearchLimit>(text, kSearchLimitNames);
 }
 
-std::optional<ParallelMode> ParseValue(const std::string& text,
-                                       ParallelMode*) {
-  return ParseEnum<ParallelMode>(text, kParallelModeNames);
+std::optional<TreeMode> ParseValue(const std::string& text, TreeMode*) {
+  return ParseEnum<TreeMode>(text, kTreeModeNames);
 }
 
 std::optional<int> ParseValue(const std::string& text, int*) {
@@ -85,8 +84,8 @@ void WriteValue(std::ostream& out, SearchLimit value) {
   out << kSearchLimitNames[static_cast<size_t>(value)];
 }
 
-void WriteValue(std::ostream& out, ParallelMode value) {
-  out << kParallelModeNames[static_cast<size_t>(value)];
+void WriteValue(std::ostream& out, TreeMode value) {
+  out << kTreeModeNames[static_cast<size_t>(value)];
 }
 
 // Parses a single AI search option, falling back to default on parse failure.

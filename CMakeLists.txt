@@ -76,6 +76,7 @@ add_library(gomoku_core STATIC
   src/match.cpp
   src/mcts.cpp
   src/replay_controller.cpp
+  src/search_options.cpp
   src/simulation.cpp
 )
 target_include_directories(gomoku_core PUBLIC include)
