@@ -26,8 +26,22 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr Action kNoAction = -1;
-constexpr std::size_t kCacheLineSize = 64;
-constexpr std::int64_t kValueScale = 1'000'000;
+constexpr int kValueScale = 4096;
+
+constexpr int kPendingBits = 12;
+constexpr int kVisitsBits = 20;
+constexpr int kValueBits = 32;
+static_assert(kPendingBits + kVisitsBits + kValueBits == 64,
+              "Packed node stats must fill 64 bits");
+
+constexpr int kVisitsShift = kPendingBits;
+constexpr int kValueShift = kPendingBits + kVisitsBits;
+
+constexpr std::uint64_t kPendingMask = (1ULL << kPendingBits) - 1;
+constexpr std::uint64_t kVisitsMask = (1ULL << kVisitsBits) - 1;
+
+constexpr std::uint64_t kPendingUnit = 1ULL;
+constexpr std::uint64_t kVisitsUnit = 1ULL << kVisitsShift;
 
 // Scoped timer that accumulates elapsed milliseconds into a SearchTiming field.
 class PhaseTimer {
@@ -56,45 +70,86 @@ enum class ExpandState : std::uint8_t {
   kExpanded = 2,
 };
 
-// Lock-free shared-tree MCTS node using std::atomic statistics and a CAS-gated
-// expansion state. Cache-line aligned to avoid false sharing between siblings.
-struct alignas(kCacheLineSize) TreeNode {
-  TreeNode* parent = nullptr;
-  TreeNode* children = nullptr;
-  std::atomic<std::int64_t> scaled_value_sum{0};
+struct NodeStats {
+  int visits = 0;
+  std::int32_t scaled_value_sum = 0;
+  int pending = 0;
+};
 
-  Action action = kNoAction;
+// Lock-free pooled shared-tree node packing scaled_value_sum, visits, and
+// pending_visits into one 64-bit atomic to halve atomic RMWs and stay 32 B.
+struct alignas(32) TreeNode {
+  TreeNode* children = nullptr;
+  std::atomic<std::uint64_t> stats{0};
+
   float prior = 0.0f;
-  std::atomic<int> visits{0};
-  std::atomic<int> pending_visits{0};
-  int child_count = 0;
+  std::int16_t action = static_cast<std::int16_t>(kNoAction);
+  std::int16_t child_count = 0;
   std::atomic<ExpandState> expand_state{ExpandState::kUnexpanded};
 
   // Initializes node fields when reusing a pooled slot across searches.
-  void Reset(TreeNode* parent_node, Action move, float move_prior) {
-    parent = parent_node;
+  void Reset(Action move, float move_prior) {
     children = nullptr;
-    scaled_value_sum.store(0, std::memory_order_relaxed);
-    action = move;
+    stats.store(0, std::memory_order_relaxed);
     prior = move_prior;
-    visits.store(0, std::memory_order_relaxed);
-    pending_visits.store(0, std::memory_order_relaxed);
+    action = static_cast<std::int16_t>(move);
     child_count = 0;
     expand_state.store(ExpandState::kUnexpanded, std::memory_order_relaxed);
   }
 
-  float MeanValue() const {
-    const int visit_count = visits.load(std::memory_order_relaxed);
-    if (visit_count == 0) return 0.0f;
+  static NodeStats Unpack(std::uint64_t packed) {
+    return {static_cast<int>((packed >> kVisitsShift) & kVisitsMask),
+            static_cast<std::int32_t>(packed >> kValueShift),
+            static_cast<int>(packed & kPendingMask)};
+  }
 
-    const std::int64_t sum = scaled_value_sum.load(std::memory_order_relaxed);
-    return static_cast<float>(static_cast<double>(sum) /
-                              (static_cast<double>(kValueScale) * visit_count));
+  NodeStats LoadStats() const {
+    return Unpack(stats.load(std::memory_order_relaxed));
+  }
+
+  int AddPending() {
+    const std::uint64_t prev =
+        stats.fetch_add(kPendingUnit, std::memory_order_relaxed);
+    const int prev_pending = static_cast<int>(prev & kPendingMask);
+    assert(prev_pending < static_cast<int>(kPendingMask));
+    return prev_pending;
+  }
+
+  void AddVisit() {
+    const std::uint64_t prev =
+        stats.fetch_add(kVisitsUnit, std::memory_order_relaxed);
+    assert(((prev >> kVisitsShift) & kVisitsMask) < kVisitsMask);
+    (void)prev;
+  }
+
+  // Atomically applies visits += 1, scaled_value_sum += scaled, pending -= 1.
+  void FinishPlayout(float value) {
+    const auto scaled = static_cast<std::int32_t>(
+        std::llround(static_cast<double>(value) * kValueScale));
+    const std::uint64_t delta =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(scaled))
+         << kValueShift) +
+        kVisitsUnit - kPendingUnit;
+    const std::uint64_t prev = stats.fetch_add(delta, std::memory_order_relaxed);
+    assert((prev & kPendingMask) > 0);
+    assert(((prev >> kVisitsShift) & kVisitsMask) < kVisitsMask);
+    const auto prev_sum = static_cast<std::int32_t>(prev >> kValueShift);
+    const std::int64_t next_sum = static_cast<std::int64_t>(prev_sum) + scaled;
+    assert(next_sum >= std::numeric_limits<std::int32_t>::min() &&
+           next_sum <= std::numeric_limits<std::int32_t>::max());
+    (void)next_sum;
+  }
+
+  float MeanValue() const {
+    const NodeStats s = LoadStats();
+    if (s.visits == 0) return 0.0f;
+
+    return static_cast<float>(static_cast<double>(s.scaled_value_sum) /
+                              (static_cast<double>(kValueScale) * s.visits));
   }
 };
 
-static_assert(sizeof(TreeNode) == kCacheLineSize,
-              "TreeNode should fit within a single cache line");
+static_assert(sizeof(TreeNode) == 32, "TreeNode should stay compact at 32 B");
 
 // Returns effective visit count used in the PUCT exploration term.
 float ExplorationCount(int visits, int pending, const SearchOptions& options) {
@@ -138,16 +193,14 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
 
   for (int i = 0; i < node.child_count; ++i) {
     TreeNode& child = node.children[i];
-    const int visits = child.visits.load(std::memory_order_relaxed);
-    const int pending = child.pending_visits.load(std::memory_order_relaxed);
-    const std::int64_t scaled_sum =
-        child.scaled_value_sum.load(std::memory_order_relaxed);
+    const NodeStats s = child.LoadStats();
 
     const float u_value =
         exploration_factor * child.prior /
-        (1.0f + ExplorationCount(visits, pending, options));
+        (1.0f + ExplorationCount(s.visits, s.pending, options));
     const float puct =
-        ExploitationValue(visits, scaled_sum, pending, options) + u_value;
+        ExploitationValue(s.visits, s.scaled_value_sum, s.pending, options) +
+        u_value;
 
     if (puct > best_puct) {
       best_puct = puct;
@@ -159,7 +212,7 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
 }
 
 // Allocates child nodes from `pool` with normalized policy priors.
-TreeNode* BuildChildren(TreeNode* parent, const Action* actions, int count,
+TreeNode* BuildChildren(const Action* actions, int count,
                         const Evaluation& evaluation,
                         NodePool<TreeNode>& pool) {
   if (count == 0) return nullptr;
@@ -177,31 +230,29 @@ TreeNode* BuildChildren(TreeNode* parent, const Action* actions, int count,
         (policy_sum > 0.0)
             ? static_cast<float>(evaluation.policy[actions[i]] / policy_sum)
             : uniform_prior;
-    children[i].Reset(parent, actions[i], prior);
+    children[i].Reset(actions[i], prior);
   }
 
   return children;
 }
 
-// Traverses from `root` to a leaf, atomically marking pending visits on `path`.
+// Traverses from `root` to a leaf, marking pending visits on depth >= 1 nodes
+// (skipping `root` to avoid unnecessary atomic contention on the hottest node).
 TreeNode* Selection(TreeNode* root, GamePosition& sim,
                     const SearchOptions& options,
                     std::vector<TreeNode*>& path) {
   TreeNode* node = root;
-  int node_pending =
-      node->pending_visits.fetch_add(1, std::memory_order_relaxed);
-  path.push_back(node);
+  int node_pending = 0;
 
   while (node->expand_state.load(std::memory_order_acquire) ==
          ExpandState::kExpanded) {
     if (node->child_count == 0) break;
 
-    const int visits = node->visits.load(std::memory_order_relaxed);
+    const int visits = node->LoadStats().visits;
     const float parent_count = ExplorationCount(visits, node_pending, options);
 
     TreeNode* child = BestChild(*node, parent_count, options);
-    node_pending =
-        child->pending_visits.fetch_add(1, std::memory_order_relaxed);
+    node_pending = child->AddPending();
 
     sim.PlayMove(child->action);
     node = child;
@@ -227,28 +278,23 @@ void Expansion(TreeNode* leaf, const GamePosition& sim,
   PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
   std::array<Action, kActionCount> actions{};
   const int count = sim.FillLegalActions(actions);
-  leaf->children = BuildChildren(leaf, actions.data(), count, evaluation, pool);
-  leaf->child_count = count;
+  leaf->children = BuildChildren(actions.data(), count, evaluation, pool);
+  leaf->child_count = static_cast<std::int16_t>(count);
   leaf->expand_state.store(ExpandState::kExpanded, std::memory_order_release);
   local_timing.nodes_allocated += count;
 }
 
-// Atomically propagates `leaf_value` back along `path` and clears pending
-// visits.
-void Backpropagation(const std::vector<TreeNode*>& path, float leaf_value) {
+// Propagates `leaf_value` back along `path` with one atomic RMW per node.
+void Backpropagation(TreeNode& root, const std::vector<TreeNode*>& path,
+                     float leaf_value) {
   float value = -leaf_value;
 
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
-    TreeNode& current = **it;
-    const auto scaled = static_cast<std::int64_t>(
-        std::llround(static_cast<double>(value) * kValueScale));
-
-    current.pending_visits.fetch_sub(1, std::memory_order_relaxed);
-    current.scaled_value_sum.fetch_add(scaled, std::memory_order_relaxed);
-    current.visits.fetch_add(1, std::memory_order_relaxed);
-
+    (**it).FinishPlayout(value);
     value = -value;
   }
+
+  root.AddVisit();
 }
 
 // Executes one full MCTS playout on the lock-free pooled tree.
@@ -287,7 +333,7 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
   // 4. Backpropagation
   {
     PhaseTimer timer(timer_ptr, &SearchTiming::backup_ms);
-    Backpropagation(path, leaf_value);
+    Backpropagation(root, path, leaf_value);
   }
 
   ++local_timing.playouts;
@@ -295,7 +341,7 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
 
 #ifndef NDEBUG
 int CountPending(const TreeNode& node) {
-  int total = node.pending_visits.load(std::memory_order_relaxed);
+  int total = node.LoadStats().pending;
   if (node.expand_state.load(std::memory_order_acquire) ==
       ExpandState::kExpanded) {
     for (int i = 0; i < node.child_count; ++i) {
@@ -366,17 +412,14 @@ std::vector<MoveStats> MCTS::Search(const GamePosition& position,
       std::array<Action, kActionCount> actions{};
       const int count = position.FillLegalActions(actions);
       root.children =
-          BuildChildren(&root, actions.data(), count, root_eval, pools[0]);
-      root.child_count = count;
+          BuildChildren(actions.data(), count, root_eval, pools[0]);
+      root.child_count = static_cast<std::int16_t>(count);
       root.expand_state.store(ExpandState::kExpanded,
                               std::memory_order_release);
       root_nodes += count;
     }
 
-    const auto scaled = static_cast<std::int64_t>(
-        std::llround(static_cast<double>(-root_eval.value) * kValueScale));
-    root.scaled_value_sum.store(scaled, std::memory_order_relaxed);
-    root.visits.store(1, std::memory_order_relaxed);
+    root.AddVisit();
 
     if (timing) {
       ++timing->playouts;
@@ -497,9 +540,9 @@ std::vector<MoveStats> MCTS::Search(const GamePosition& position,
 
   for (int i = 0; i < root.child_count; ++i) {
     const TreeNode& child = root.children[i];
-    stats.push_back({child.action,
-                     child.visits.load(std::memory_order_relaxed),
-                     child.prior, child.MeanValue()});
+    stats.push_back(
+        {child.action, child.LoadStats().visits, child.prior,
+         child.MeanValue()});
   }
 
   return stats;
