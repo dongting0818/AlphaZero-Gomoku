@@ -27,41 +27,97 @@ enum class ExpandState : std::uint8_t {
   kExpanded = 2,
 };
 
-// Lock-free shared-tree MCTS node using std::atomic statistics and a CAS-gated
-// expansion state. Cache-line aligned to avoid false sharing between siblings.
-struct alignas(kCacheLineSize) TreeNode {
-  TreeNode* parent = nullptr;
-  Action action = kNoAction;
+constexpr int kPendingBits = 14;
+constexpr int kVisitsBits = 25;
+constexpr int kTwiceWinsBits = 25;
+static_assert(kPendingBits + kVisitsBits + kTwiceWinsBits == 64,
+              "Packed node stats must fill 64 bits");
 
-  std::atomic<int> visits{0};
-  std::atomic<std::int64_t> twice_wins{0};  // win = +2, draw = +1, loss = +0
-  std::atomic<int> pending_visits{0};
+constexpr int kVisitsShift = kPendingBits;
+constexpr int kTwiceWinsShift = kPendingBits + kVisitsBits;
 
-  std::atomic<ExpandState> expand_state{ExpandState::kUnexpanded};
+constexpr std::uint64_t kPendingMask = (1ULL << kPendingBits) - 1;
+constexpr std::uint64_t kVisitsMask = (1ULL << kVisitsBits) - 1;
+constexpr std::uint64_t kTwiceWinsMask = (1ULL << kTwiceWinsBits) - 1;
+
+constexpr std::uint64_t kPendingUnit = 1ULL;
+constexpr std::uint64_t kVisitsUnit = 1ULL << kVisitsShift;
+constexpr std::uint64_t kTwiceWinsUnit = 1ULL << kTwiceWinsShift;
+
+struct NodeStats {
+  int visits = 0;
+  int twice_wins = 0;  // win = +2, draw = +1, loss = +0
+  int pending = 0;
+};
+
+// Lock-free pooled shared-tree node packing visits, twice_wins, and
+// pending_visits into one 64-bit atomic to halve atomic RMWs and stay 32 B.
+struct alignas(32) TreeNode {
   TreeNode* children = nullptr;
-  int child_count = 0;
+  std::atomic<std::uint64_t> stats{0};
+
+  std::int16_t action = static_cast<std::int16_t>(kNoAction);
+  std::int16_t child_count = 0;
+  std::atomic<ExpandState> expand_state{ExpandState::kUnexpanded};
 
   // Initializes node fields when reusing a pooled slot across searches.
-  void Reset(TreeNode* parent_node, Action move) {
-    parent = parent_node;
-    action = move;
-    visits.store(0, std::memory_order_relaxed);
-    twice_wins.store(0, std::memory_order_relaxed);
-    pending_visits.store(0, std::memory_order_relaxed);
-    expand_state.store(ExpandState::kUnexpanded, std::memory_order_relaxed);
+  void Reset(Action move) {
     children = nullptr;
+    stats.store(0, std::memory_order_relaxed);
+    action = static_cast<std::int16_t>(move);
     child_count = 0;
+    expand_state.store(ExpandState::kUnexpanded, std::memory_order_relaxed);
+  }
+
+  static NodeStats Unpack(std::uint64_t packed) {
+    return {static_cast<int>((packed >> kVisitsShift) & kVisitsMask),
+            static_cast<int>((packed >> kTwiceWinsShift) & kTwiceWinsMask),
+            static_cast<int>(packed & kPendingMask)};
+  }
+
+  NodeStats LoadStats() const {
+    return Unpack(stats.load(std::memory_order_relaxed));
+  }
+
+  void AddPending() {
+    const std::uint64_t prev =
+        stats.fetch_add(kPendingUnit, std::memory_order_relaxed);
+    assert((prev & kPendingMask) < kPendingMask);
+    (void)prev;
+  }
+
+  void AddVisit() {
+    const std::uint64_t prev =
+        stats.fetch_add(kVisitsUnit, std::memory_order_relaxed);
+    assert(((prev >> kVisitsShift) & kVisitsMask) < kVisitsMask);
+    (void)prev;
+  }
+
+  // Atomically applies visits += 1, twice_wins += score, and pending -= 1.
+  void FinishPlayout(int score) {
+    assert(score >= 0 && score <= kWinScore);
+    const std::uint64_t delta =
+        (static_cast<std::uint64_t>(score) * kTwiceWinsUnit) + kVisitsUnit -
+        kPendingUnit;
+    const std::uint64_t prev = stats.fetch_add(delta, std::memory_order_relaxed);
+    assert((prev & kPendingMask) > 0);
+    assert(((prev >> kVisitsShift) & kVisitsMask) < kVisitsMask);
+    assert(((prev >> kTwiceWinsShift) & kTwiceWinsMask) +
+               static_cast<std::uint64_t>(score) <=
+           kTwiceWinsMask);
+    (void)prev;
   }
 
   float WinRate() const {
-    const int visit_count = visits.load(std::memory_order_relaxed);
-    if (visit_count == 0) return 0.0f;
+    const NodeStats s = LoadStats();
+    if (s.visits == 0) return 0.0f;
 
-    const std::int64_t score = twice_wins.load(std::memory_order_relaxed);
-    return static_cast<float>(score) /
-           static_cast<float>(kWinScore * visit_count);
+    return static_cast<float>(s.twice_wins) /
+           static_cast<float>(kWinScore * s.visits);
   }
 };
+
+static_assert(sizeof(TreeNode) == 32, "TreeNode should stay compact at 32 B");
 
 // Returns effective visit count used in the UCT exploration term.
 float ExplorationCount(int visits, int pending, const SearchOptions& options) {
@@ -108,17 +164,15 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
 
   for (int i = 0; i < node.child_count; ++i) {
     TreeNode& child = node.children[i];
-    const int visits = child.visits.load(std::memory_order_relaxed);
-    const int pending = child.pending_visits.load(std::memory_order_relaxed);
-    const float child_count = ExplorationCount(visits, pending, options);
+    const NodeStats s = child.LoadStats();
+    const float child_count = ExplorationCount(s.visits, s.pending, options);
     if (child_count <= 0.0f) return &child;
 
-    const std::int64_t twice_wins =
-        child.twice_wins.load(std::memory_order_relaxed);
     const float exploration =
         options.c_uct * std::sqrt(log_parent_visits / child_count);
     const float uct =
-        ExploitationValue(visits, twice_wins, pending, options) + exploration;
+        ExploitationValue(s.visits, s.twice_wins, s.pending, options) +
+        exploration;
 
     if (uct > best_uct) {
       best_uct = uct;
@@ -130,36 +184,34 @@ TreeNode* BestChild(TreeNode& node, float parent_count,
 }
 
 // Allocates child nodes from `pool` and initializes them with `actions`.
-TreeNode* BuildChildren(TreeNode* parent, const Action* actions, int count,
+TreeNode* BuildChildren(const Action* actions, int count,
                         NodePool<TreeNode>& pool) {
   if (count == 0) return nullptr;
 
   TreeNode* children = pool.AllocateArray(static_cast<std::size_t>(count));
   for (int i = 0; i < count; ++i) {
-    children[i].Reset(parent, actions[i]);
+    children[i].Reset(actions[i]);
   }
 
   return children;
 }
 
-// Traverses from `root` to a leaf, atomically marking pending visits on `path`.
+// Traverses from `root` to a leaf, marking pending visits on depth >= 1 nodes
+// (skipping `root` to avoid unnecessary atomic contention on the hottest node).
 TreeNode* Selection(TreeNode* root, GamePosition& sim,
                     const SearchOptions& options,
                     std::vector<TreeNode*>& path) {
   TreeNode* node = root;
-  root->pending_visits.fetch_add(1, std::memory_order_relaxed);
-  path.push_back(node);
 
   while (node->expand_state.load(std::memory_order_acquire) ==
          ExpandState::kExpanded) {
     if (node->child_count == 0) break;
 
-    const int visits = node->visits.load(std::memory_order_relaxed);
-    const int pending = node->pending_visits.load(std::memory_order_relaxed);
-    const float parent_count = ExplorationCount(visits, pending, options);
+    const NodeStats s = node->LoadStats();
+    const float parent_count = ExplorationCount(s.visits, s.pending, options);
 
     TreeNode* child = BestChild(*node, parent_count, options);
-    child->pending_visits.fetch_add(1, std::memory_order_relaxed);
+    child->AddPending();
 
     sim.PlayMove(child->action);
     node = child;
@@ -185,15 +237,15 @@ TreeNode* Expansion(TreeNode* leaf, GamePosition& sim,
   PhaseTimer timer(timer_ptr, &SearchTiming::expansion_ms);
   std::array<Action, kActionCount> actions{};
   const int count = sim.FillLegalActions(actions);
-  leaf->children = BuildChildren(leaf, actions.data(), count, pool);
-  leaf->child_count = count;
+  leaf->children = BuildChildren(actions.data(), count, pool);
+  leaf->child_count = static_cast<std::int16_t>(count);
   leaf->expand_state.store(ExpandState::kExpanded, std::memory_order_release);
   local_timing.nodes_allocated += count;
 
   if (count == 0) return leaf;
 
   TreeNode* child = &leaf->children[0];
-  child->pending_visits.fetch_add(1, std::memory_order_relaxed);
+  child->AddPending();
   sim.PlayMove(child->action);
   path.push_back(child);
 
@@ -205,16 +257,15 @@ int Simulation(const GamePosition& position, Rng& rng) {
   return Rollout(position, rng);
 }
 
-// Atomically propagates `score` back along `path` and clears pending visits.
-void Backpropagation(const std::vector<TreeNode*>& path, int score) {
+// Propagates `score` back along `path` with one atomic RMW per node.
+void Backpropagation(TreeNode& root, const std::vector<TreeNode*>& path,
+                     int score) {
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
-    TreeNode& current = **it;
-    current.pending_visits.fetch_sub(1, std::memory_order_relaxed);
-    current.twice_wins.fetch_add(score, std::memory_order_relaxed);
-    current.visits.fetch_add(1, std::memory_order_relaxed);
-
+    (**it).FinishPlayout(score);
     score = kWinScore - score;
   }
+
+  root.AddVisit();
 }
 
 // Executes one full MCTS playout on the lock-free pooled tree.
@@ -234,8 +285,7 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
   }
 
   // 2. Expansion
-  if (!sim.is_terminal() &&
-      node->visits.load(std::memory_order_relaxed) > 0) {
+  if (!sim.is_terminal() && node->LoadStats().visits > 0) {
     node = Expansion(node, sim, path, pool, local_timing, timer_ptr);
   }
 
@@ -249,7 +299,7 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
   // 4. Backpropagation (flip perspective to the player who moved into `node`)
   {
     PhaseTimer timer(timer_ptr, &SearchTiming::backup_ms);
-    Backpropagation(path, kWinScore - rollout_score);
+    Backpropagation(root, path, kWinScore - rollout_score);
   }
 
   ++local_timing.playouts;
@@ -257,7 +307,7 @@ void RunPlayout(TreeNode& root, const GamePosition& position,
 
 #ifndef NDEBUG
 int CountPending(const TreeNode& node) {
-  int total = node.pending_visits.load(std::memory_order_relaxed);
+  int total = node.LoadStats().pending;
   if (node.expand_state.load(std::memory_order_acquire) ==
       ExpandState::kExpanded) {
     for (int i = 0; i < node.child_count; ++i) {
@@ -303,8 +353,8 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
     PhaseTimer timer(timing, &SearchTiming::expansion_ms);
     std::array<Action, kActionCount> actions{};
     const int count = position.FillLegalActions(actions);
-    root.children = BuildChildren(&root, actions.data(), count, pools[0]);
-    root.child_count = count;
+    root.children = BuildChildren(actions.data(), count, pools[0]);
+    root.child_count = static_cast<std::int16_t>(count);
     root.expand_state.store(ExpandState::kExpanded, std::memory_order_release);
     root_nodes += count;
   }
@@ -366,9 +416,8 @@ std::vector<MoveStats> SearchTree(const GamePosition& position,
 
   for (int i = 0; i < root.child_count; ++i) {
     const TreeNode& child = root.children[i];
-    stats.push_back({child.action,
-                     child.visits.load(std::memory_order_relaxed),
-                     child.WinRate()});
+    stats.push_back(
+        {child.action, child.LoadStats().visits, child.WinRate()});
   }
 
   return stats;
