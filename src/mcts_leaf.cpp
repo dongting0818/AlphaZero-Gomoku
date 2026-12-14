@@ -56,9 +56,25 @@ std::vector<MoveStats> SearchLeaf(const GamePosition& position,
     Rng rng(DeriveWorkerSeed(seed, worker_id));
 
     while (true) {
-      // 1. Selection & 2. Expansion (single thread on the shared tree)
+      // 4. Backpropagation (previous batch) + 1. Selection & 2. Expansion
+      // Merged into one single region to avoid an extra barrier per batch.
 #pragma omp single
       {
+        if (leaf != nullptr) {
+          if (timing) {
+            const auto elapsed = std::chrono::duration<double, std::milli>(
+                Clock::now() - rollout_start);
+            timing->rollout_ms += elapsed.count();
+          }
+
+          {
+            PhaseTimer timer(timing, &SearchTiming::backup_ms);
+            mcts_seq::Backpropagation(leaf, batch_score, batch);
+          }
+
+          playouts += batch;
+        }
+
         if (options.search_limit == SearchLimit::kThinkTime) {
           batch = (Clock::now() < deadline) ? num_threads : 0;
         } else {
@@ -95,23 +111,6 @@ std::vector<MoveStats> SearchLeaf(const GamePosition& position,
 #pragma omp for schedule(static, 1) reduction(+ : batch_score)
       for (int i = 0; i < batch; ++i) {
         batch_score += kWinScore - mcts_seq::Simulation(sim, rng);
-      }
-
-      // 4. Backpropagation (single thread updates the selected path)
-#pragma omp single
-      {
-        if (timing) {
-          const auto elapsed = std::chrono::duration<double, std::milli>(
-              Clock::now() - rollout_start);
-          timing->rollout_ms += elapsed.count();
-        }
-
-        {
-          PhaseTimer timer(timing, &SearchTiming::backup_ms);
-          mcts_seq::Backpropagation(leaf, batch_score, batch);
-        }
-
-        playouts += batch;
       }
     }
 
